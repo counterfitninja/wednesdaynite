@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+
+{% block title %}Season Archive - Wednesday Night FC{% endblock %}
+
+{% block content %}
+<div style="display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap;">
+    <a href="/leaderboard" class="btn">← Back to Leaderboard</a>
+    <a href="{{ url_for('leaderboard', year='all-time') }}" class="btn" style="background: #1f2937;">All-Time Leaderboard</a>
+    <a href="/stats/guide" class="btn">Stats Guide</a>
+</div>
+
+<div class="card" style="border-top: 5px solid #e91e63;">
+    <p style="color: #e91e63; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 8px;">The archive</p>
+    <h1>Season archive</h1>
+    <p style="color: #7f8c8d; max-width: 680px;">
+        Every season stays in the database. Choose a year to revisit its leaderboard, results and attendance record.
+        The active season is {{ active_year }}.
+    </p>
+</div>
+
+<div class="card">
+    {% if season_rows %}
+    <div style="display: grid; gap: 12px;">
+        {% for season in season_rows %}
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 18px; border: 1px solid #e5e7eb; border-left: 5px solid {{ '#e91e63' if season.is_active else '#95a5a6' }}; background: {{ '#fff7fb' if season.is_active else '#f8f9fa' }};">
+            <div>
+                <h2 style="margin-bottom: 4px;">{{ season.year }}{% if season.is_active %} <span class="badge" style="background: #fde3ef; color: #a61b58; vertical-align: middle;">Active</span>{% endif %}</h2>
+                <p style="color: #7f8c8d; margin: 0;">
+                    {{ season.scored_games }} scored {{ 'game' if season.scored_games == 1 else 'games' }}
+                    · {{ season.total_games }} non-abandoned {{ 'session' if season.total_games == 1 else 'sessions' }}
+                </p>
+            </div>
+            <a href="{{ url_for('leaderboard', year=season.year) }}" class="btn" style="background: {{ '#e91e63' if season.is_active else '#2c3e50' }};">
+                View {{ season.year }} stats →
+            </a>
+        </div>
+        {% endfor %}
+    </div>
+    {% else %}
+    <p>No seasons have been recorded yet.</p>
+    {% endif %}
+</div>
+{% endblock %}

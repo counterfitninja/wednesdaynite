@@ -14,7 +14,7 @@
         <li>Go to <strong>Admin Games</strong> and open this week’s game.</li>
         <li>Record attendance: bulk paste names or set individual statuses.</li>
 <li>After the match, enter the final score in game edit.</li>
-        <li>If cancelled/stopped, mark the game as abandoned.</li>
+        <li>If the pitch is unavailable and the match never happens, mark it as <strong>Not played</strong>. Use <strong>Abandoned</strong> for a match that was cancelled or stopped after being scheduled to play.</li>
         <li>Check leaderboard to confirm wins and attendance updated.</li>
     </ol>
 </div>
@@ -37,10 +37,10 @@
 <div class="card">
     <h2>Important Rules</h2>
     <ul style="padding-left: 20px;">
-        <li><strong>Abandoned games</strong> are excluded from stats and have no final scores.</li>
+        <li><strong>Abandoned</strong> and <strong>Not played</strong> games are excluded from stats and have no final scores.</li>
         <li>Only <strong>playing</strong> counts for attendance percentage.</li>
-        <li>Attendance denominator is all <strong>past, non-abandoned</strong> games.</li>
-        <li>Leaderboard is based on saved team assignments + final scores for the current year.</li>
+        <li>Attendance denominator is all <strong>past, played</strong> games; abandoned and not-played games are excluded.</li>
+        <li>Leaderboard is based on saved team assignments + final scores for the active season. Use the season archive to revisit previous years.</li>
     </ul>
 </div>
 
@@ -53,7 +53,7 @@
     <h2>Quick Troubleshooting</h2>
     <ul style="padding-left: 20px;">
         <li><strong>Can’t open admin pages:</strong> log in at <strong>/login</strong>.</li>
-<li><strong>Stats look off:</strong> check whether a game was marked abandoned.</li>
+<li><strong>Stats look off:</strong> check whether a game was marked abandoned or not played.</li>
         <li><strong>Import name mismatch:</strong> make sure player aliases are consistent.</li>
     </ul>
     <p style="margin-top: 15px; color: #7f8c8d;">Full written guide is also in the repo: <strong>HOW_IT_WORKS.md</strong>.</p>

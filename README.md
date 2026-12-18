@@ -6,7 +6,7 @@ Simple Flask app for managing weekly casual football games:
 - record scores
 - view win + attendance leaderboards
 - view all-time team goals scored and conceded per player
-- mark matches as abandoned (excluded from stats)
+- mark matches as abandoned or not played (both excluded from stats)
 
 ## Tech Stack
 - Python + Flask
@@ -89,7 +89,7 @@ gunicorn app:app --bind 0.0.0.0:5000
 
 ### Core Tables
 - `players` — player profiles and skill rating
-- `games` — game metadata, scores, abandoned flag
+- `games` — game metadata, scores, and game status
 - `attendance` — per-game player status
 - `team_assignments` — generated/manual team splits
 - `settings` — app-level toggles
@@ -99,11 +99,15 @@ gunicorn app:app --bind 0.0.0.0:5000
 - Attendance statuses: `playing`, `maybe`, `not_playing`.
 - Team generation + manual team assignment.
 - Score tracking for team 1/team 2.
-- **Abandoned match support**:
-	- Can be toggled in admin.
-	- Scores are cleared when abandoned.
-	- Excluded from attendance and win stats.
-	- Final-score shortcut skips abandoned games.
+- **Cancelled match support**:
+	- Use **Abandoned** for a scheduled match that is cancelled or stopped.
+	- Use **Not played** when the pitch is unavailable and the match never takes place.
+	- Both statuses clear scores and exclude the game from attendance and win stats.
+	- Final-score shortcut skips games with either status.
+- **Not played support**:
+	- Use when the pitch is unavailable and the match never takes place.
+	- Scores are cleared and the game is excluded from attendance and win stats.
+	- Remains distinct from abandoned in the admin and game history.
 
 ## Admin Workflows
 ### Match day flow
@@ -112,7 +116,7 @@ gunicorn app:app --bind 0.0.0.0:5000
 3. Generate teams or set manual teams.
 4. After match, edit score.
    - To let someone enter the final score without an admin login, open the game's **Edit** page and create a private score link. Copy and share it only with someone you trust; anyone with the link can change that game's score. Use **Revoke & regenerate link** to invalidate the old link. Abandoned games cannot be updated through it.
-5. If cancelled/stopped, mark game abandoned.
+5. If the match is cancelled or stopped, mark it **Abandoned**. If the pitch is unavailable and it never takes place, mark it **Not played**.
 
 ### Player management flow
 1. Add/edit players in `/admin/players`.
@@ -131,10 +135,14 @@ gunicorn app:app --bind 0.0.0.0:5000
 - `/admin/players` — manage players + attendance stats
 - `/admin/settings` — notifications toggle
 - `/leaderboard` — wins + attendance leaderboards
+- `/leaderboard/all-time` — forever wins and attendance leaderboard across every season
+- `/seasons` — browse active and archived seasons
 - `/stats/goals` — all-time goals scored and conceded by each player's teams, combining both team colours (not individual goals), plus the number of games included; excludes abandoned games and games without both scores
 - `/stats/matchups` — pick a main player to see all-time with/against frequencies for each other player; optionally select a combination that must all be teammates or all opponents in the same match (extra players are allowed). Shows split combinations separately and percentages of the main player's completed games; excludes abandoned games, missing scores and invalid team assignments
 - `/import` — CSV import page
 - `/healthz` or `/status` — health/version check
+
+Season stats use the active season selected in Admin → Settings. Starting a new season archives the previous year without deleting games, attendance or team assignments. Archived seasons remain available from `/seasons`.
 
 The footer and health endpoints show release version `2026.10.15.1` followed by the app's startup timestamp. The service worker refreshes old app caches and loads pages from the network so a cached homepage cannot hide a deployed update.
 
@@ -201,19 +209,19 @@ Note:
 - **Port already in use:** change `PORT` in `app.py` or stop conflicting process.
 - **`gunicorn` not found:** install it in the active environment (`pip install gunicorn`).
 - **Template changes not visible:** hard refresh browser / restart app.
-- **Stats look wrong after cancellation:** verify match is marked abandoned in admin.
+- **Stats look wrong after cancellation:** verify the match is marked **Abandoned** or **Not played** in admin.
 
 ## Maintenance
 - Keep migrations additive in `init_db()`.
 - Avoid destructive schema changes on live DB without backup.
-- Prefer soft status changes (e.g., abandoned) over deleting historical games.
+- Prefer soft status changes (e.g., **Abandoned** or **Not played**) over deleting historical games.
 - Review and rotate admin credentials periodically.
 
 ## Good Practice Checklist
 - Set `ADMIN_PASSWORD` and `SECRET_KEY` in every non-local environment.
 - Back up `football.db` before major data/admin changes.
 - Keep `app.py` migrations additive (new columns via guarded `ALTER TABLE`).
-- Use the abandoned flag instead of deleting historically relevant cancelled matches.
+- Use the game status instead of deleting historically relevant cancelled matches.
 
 ## Future Improvements (Optional)
 - Add automated tests for leaderboard and attendance calculations.

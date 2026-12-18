@@ -641,6 +641,67 @@ def get_bool_setting(conn, key, default=False):
     return str(setting['value']).strip().lower() == 'true'
 
 
+def parse_season_year(value):
+    try:
+        year = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return year if 2000 <= year <= 2100 else None
+
+
+def get_active_season_year(conn):
+    setting = conn.execute(
+        "SELECT value FROM settings WHERE key = 'active_season_year'"
+    ).fetchone()
+    year = parse_season_year(setting['value']) if setting else None
+    if year is not None:
+        return year
+
+    year = datetime.now().year
+    conn.execute(
+        '''
+        INSERT OR REPLACE INTO settings (key, value)
+        VALUES ('active_season_year', ?)
+        ''',
+        (str(year),)
+    )
+    return year
+
+
+def get_requested_season_year(conn=None):
+    requested_year = parse_season_year(request.args.get('year'))
+    if requested_year is not None:
+        return requested_year
+
+    if conn is not None:
+        return get_active_season_year(conn)
+
+    with get_db() as season_conn:
+        return get_active_season_year(season_conn)
+
+
+def get_available_season_years(conn):
+    years = {
+        row['year']
+        for row in conn.execute(
+            '''
+            SELECT DISTINCT CAST(strftime('%Y', date) AS INTEGER) AS year
+            FROM games
+            WHERE date IS NOT NULL
+            '''
+        ).fetchall()
+        if row['year'] is not None
+    }
+    years.update(
+        row['year']
+        for row in conn.execute(
+            'SELECT year FROM season_archives'
+        ).fetchall()
+    )
+    years.add(get_active_season_year(conn))
+    return sorted(years, reverse=True)
+
+
 MAX_SHARED_IMAGE_BYTES = 8 * 1024 * 1024
 
 
@@ -1212,6 +1273,20 @@ def init_db():
         ''')
 
         conn.execute('''
+            CREATE TABLE IF NOT EXISTS season_archives (
+                year INTEGER PRIMARY KEY,
+                archived_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        conn.execute(
+            '''
+            INSERT OR IGNORE INTO settings (key, value)
+            VALUES ('active_season_year', ?)
+            ''',
+            (str(datetime.now().year),)
+        )
+
+        conn.execute('''
             CREATE TABLE IF NOT EXISTS sticker_players (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE,
@@ -1320,6 +1395,8 @@ def init_db():
         except sqlite3.OperationalError:
             pass  # Column already exists
 
+        # Legacy status column values: 0 active, 1 abandoned, 2 not played.
+        # Keep the existing column for backwards compatibility with deployed DBs.
         conn.execute('UPDATE games SET is_abandoned = 0 WHERE is_abandoned IS NULL')
 
         # Migration: an earlier, never-wired-up attempt at paypal_transactions used a
@@ -1526,7 +1603,12 @@ def index():
                 'players_count': attendance['count'] if attendance else 0,
                 'team1_score': team1_score,
                 'team2_score': team2_score,
-                'is_abandoned': game['is_abandoned'] if 'is_abandoned' in game.keys() else 0
+                'is_abandoned': game['is_abandoned'] if 'is_abandoned' in game.keys() else 0,
+                'status': (
+                    'not_played' if game['is_abandoned'] == 2
+                    else 'abandoned' if game['is_abandoned'] == 1
+                    else 'active'
+                )
             })
     
     has_prev = page > 1
@@ -1553,7 +1635,7 @@ def admin():
 @login_required
 def admin_games():
     status_filter = request.args.get('status', 'all')
-    if status_filter not in ('all', 'active', 'abandoned'):
+    if status_filter not in ('all', 'active', 'abandoned', 'not_played'):
         status_filter = 'all'
     page = request.args.get('page', 1, type=int)
     if page < 1:
@@ -1586,6 +1668,18 @@ def admin_games():
                 ORDER BY date DESC
                 LIMIT ? OFFSET ?
             ''', (per_page, offset)).fetchall()
+        elif status_filter == 'not_played':
+            total_games = conn.execute('''
+                SELECT COUNT(*) as count
+                FROM games
+                WHERE is_abandoned = 2
+            ''').fetchone()['count']
+            games = conn.execute('''
+                SELECT * FROM games
+                WHERE is_abandoned = 2
+                ORDER BY date DESC
+                LIMIT ? OFFSET ?
+            ''', (per_page, offset)).fetchall()
         else:
             total_games = conn.execute('SELECT COUNT(*) as count FROM games').fetchone()['count']
             games = conn.execute(
@@ -1615,7 +1709,12 @@ def admin_games():
                 'notes': game['notes'],
                 'players_count': attendance['players_count'] if attendance else 0,
                 'unpaid_count': attendance['unpaid_count'] if attendance and attendance['unpaid_count'] is not None else 0,
-                'is_abandoned': game['is_abandoned'] if 'is_abandoned' in game.keys() else 0
+                'is_abandoned': game['is_abandoned'] if 'is_abandoned' in game.keys() else 0,
+                'status': (
+                    'not_played' if game['is_abandoned'] == 2
+                    else 'abandoned' if game['is_abandoned'] == 1
+                    else 'active'
+                )
             })
     
     has_prev = page > 1
@@ -1834,14 +1933,48 @@ def admin_settings():
         except (TypeError, ValueError):
             rankings_face_size = 16
         rankings_face_size = max(8, min(36, rankings_face_size))
+        active_season_year = get_active_season_year(conn)
     
     return render_template(
         'admin_settings.html',
         notifications_enabled=notifications_enabled,
         stickers_enabled=stickers_feature_enabled,
         weekly_payment_amount=weekly_payment_amount,
-        rankings_face_size=rankings_face_size
+        rankings_face_size=rankings_face_size,
+        active_season_year=active_season_year,
+        next_season_year=active_season_year + 1,
+        season_reset=request.args.get('season_reset'),
+        season_error=request.args.get('season_error')
     )
+
+
+@app.route('/admin/seasons/reset', methods=['POST'])
+@login_required
+def reset_season():
+    with get_db() as conn:
+        active_year = get_active_season_year(conn)
+        target_year = parse_season_year(request.form.get('season_year'))
+        if target_year is None or target_year <= active_year:
+            return redirect(url_for(
+                'admin_settings',
+                season_error=f'Enter a new season year after {active_year}.'
+            ))
+
+        conn.execute(
+            'INSERT OR REPLACE INTO season_archives (year) VALUES (?)',
+            (active_year,)
+        )
+        conn.execute(
+            '''
+            INSERT OR REPLACE INTO settings (key, value)
+            VALUES ('active_season_year', ?)
+            ''',
+            (str(target_year),)
+        )
+        conn.commit()
+
+    return redirect(url_for('admin_settings', season_reset=target_year))
+
 
 @app.route('/api/settings/notifications')
 def get_notification_setting():
@@ -1883,10 +2016,46 @@ def players():
             players = conn.execute('SELECT id, name FROM players ORDER BY name').fetchall()
         return render_template('players_public.html', players=players)
 
+@app.route('/seasons')
+def seasons():
+    with get_db() as conn:
+        active_year = get_active_season_year(conn)
+        season_years = get_available_season_years(conn)
+        season_rows = []
+        for year in season_years:
+            summary = conn.execute(
+                '''
+                SELECT
+                    COUNT(*) AS total_games,
+                    SUM(
+                        CASE
+                            WHEN team1_score IS NOT NULL AND team2_score IS NOT NULL
+                            THEN 1 ELSE 0
+                        END
+                    ) AS scored_games
+                FROM games
+                WHERE strftime('%Y', date) = ?
+                    AND (is_abandoned IS NULL OR is_abandoned = 0)
+                ''',
+                (str(year),)
+            ).fetchone()
+            season_rows.append({
+                'year': year,
+                'total_games': summary['total_games'] or 0,
+                'scored_games': summary['scored_games'] or 0,
+                'is_active': year == active_year
+            })
+
+    return render_template(
+        'seasons.html',
+        active_year=active_year,
+        season_rows=season_rows
+    )
+
+
 @app.route('/leaderboard')
 def leaderboard():
     from datetime import datetime
-    current_year = datetime.now().year
     form_guide_lookup = {}
     best_active_streak = None
     best_synergy_pair = None
@@ -1898,6 +2067,32 @@ def leaderboard():
     top_yellow_winner = None
     
     with get_db() as conn:
+        if request.args.get('year') == 'all-time':
+            data = build_all_time_leaderboard_data(conn)
+            return render_template(
+                'leaderboard.html',
+                leaderboard=data['leaderboard'],
+                form_guide_lookup={},
+                attendance_leaderboard=data['attendance'],
+                total_games=data['completed_games'],
+                total_players=len(data['leaderboard']),
+                average_players_per_game=data['average_players_per_game'],
+                average_games_per_player=data['average_games_per_player'],
+                year='All-Time',
+                all_time=True,
+                best_active_streak=None,
+                best_synergy_pair=None,
+                momentum_lookup={},
+                top_hot_player=None,
+                color_win_totals=color_win_totals,
+                color_player_leaders=[],
+                top_pink_winner=None,
+                top_yellow_winner=None,
+                available_seasons=get_available_season_years(conn),
+                final_score_game_id=None
+            )
+
+        current_year = get_requested_season_year(conn)
         latest_pending = conn.execute('''
             SELECT id, date FROM games
             WHERE date <= date('now')
@@ -2298,6 +2493,8 @@ def leaderboard():
                     f"{format_name_with_initial(best_synergy_pair['player_a'])} + "
                     f"{format_name_with_initial(best_synergy_pair['player_b'])}"
                 )
+
+        available_seasons = get_available_season_years(conn)
     
     return render_template('leaderboard.html', 
                          leaderboard=leaderboard,
@@ -2308,6 +2505,7 @@ def leaderboard():
                          average_players_per_game=average_players_per_game,
                          average_games_per_player=average_games_per_player,
                          year=current_year,
+                         all_time=False,
                          best_active_streak=best_active_streak,
                          best_synergy_pair=best_synergy_pair,
                          momentum_lookup=momentum_lookup,
@@ -2316,14 +2514,144 @@ def leaderboard():
                          color_player_leaders=color_player_leaders,
                          top_pink_winner=top_pink_winner,
                          top_yellow_winner=top_yellow_winner,
+                         available_seasons=available_seasons,
                          final_score_game_id=final_score_target['id'] if final_score_target else None)
+
+
+def build_all_time_leaderboard_data(conn):
+    leaderboard_rows = conn.execute('''
+            SELECT
+                p.id,
+                p.name,
+                SUM(CASE
+                    WHEN (ta.team_number = 1 AND g.team1_score > g.team2_score) OR
+                         (ta.team_number = 2 AND g.team2_score > g.team1_score)
+                    THEN 1 ELSE 0
+                END) AS wins,
+                SUM(CASE
+                    WHEN g.team1_score = g.team2_score
+                    THEN 1 ELSE 0
+                END) AS draws,
+                SUM(CASE
+                    WHEN (ta.team_number = 1 AND g.team1_score < g.team2_score) OR
+                         (ta.team_number = 2 AND g.team2_score < g.team1_score)
+                    THEN 1 ELSE 0
+                END) AS losses,
+                COUNT(*) AS total_games
+            FROM players p
+            JOIN team_assignments ta ON ta.player_id = p.id
+            JOIN games g ON g.id = ta.game_id
+            WHERE g.team1_score IS NOT NULL
+                AND g.team2_score IS NOT NULL
+                AND (g.is_abandoned IS NULL OR g.is_abandoned = 0)
+            GROUP BY p.id, p.name
+            ORDER BY wins DESC, total_games DESC, p.name COLLATE NOCASE, p.id
+        ''').fetchall()
+
+    leaderboard = []
+    for row in leaderboard_rows:
+        total_games = row['total_games'] or 0
+        wins = row['wins'] or 0
+        draws = row['draws'] or 0
+        losses = row['losses'] or 0
+        leaderboard.append({
+            'id': row['id'],
+            'name': row['name'],
+            'wins': wins,
+            'draws': draws,
+            'losses': losses,
+            'total_games': total_games,
+            'win_percentage': round(wins * 100.0 / total_games, 1) if total_games else 0.0,
+            'non_loss_percentage': round((wins + draws) * 100.0 / total_games, 1) if total_games else 0.0
+        })
+
+    completed_games = conn.execute('''
+            SELECT COUNT(*) AS count
+            FROM games
+            WHERE team1_score IS NOT NULL
+                AND team2_score IS NOT NULL
+                AND (is_abandoned IS NULL OR is_abandoned = 0)
+        ''').fetchone()['count']
+
+    attendance_total_games = conn.execute('''
+            SELECT COUNT(*) AS count
+            FROM games
+            WHERE date <= date('now')
+                AND (is_abandoned IS NULL OR is_abandoned = 0)
+        ''').fetchone()['count']
+
+    attendance_rows = conn.execute('''
+            SELECT
+                p.id,
+                p.name,
+                COUNT(DISTINCT CASE
+                    WHEN a.status = 'playing'
+                        AND g.date <= date('now')
+                        AND (g.is_abandoned IS NULL OR g.is_abandoned = 0)
+                    THEN a.game_id END) AS games_played
+            FROM players p
+            LEFT JOIN attendance a ON a.player_id = p.id
+            LEFT JOIN games g ON g.id = a.game_id
+            GROUP BY p.id, p.name
+            ORDER BY games_played DESC, p.name COLLATE NOCASE, p.id
+        ''').fetchall()
+
+    attendance = [
+        {
+            'id': row['id'],
+            'name': row['name'],
+            'games_played': row['games_played'] or 0,
+            'attendance_rate': round(
+                (row['games_played'] or 0) * 100.0 / attendance_total_games, 1
+            ) if attendance_total_games else 0.0
+        }
+        for row in attendance_rows
+    ]
+
+    participation = conn.execute('''
+        WITH qualifying_games AS (
+            SELECT id
+            FROM games
+            WHERE date <= date('now')
+                AND (is_abandoned IS NULL OR is_abandoned = 0)
+        ),
+        qualifying_appearances AS (
+            SELECT a.game_id, a.player_id
+            FROM attendance a
+            JOIN qualifying_games g ON g.id = a.game_id
+            WHERE a.status = 'playing'
+        )
+        SELECT
+            (SELECT COUNT(*) FROM qualifying_games) AS game_count,
+            COUNT(*) AS appearance_count,
+            COUNT(DISTINCT player_id) AS active_player_count
+        FROM qualifying_appearances
+    ''').fetchone()
+    game_count = participation['game_count'] or 0
+    appearance_count = participation['appearance_count'] or 0
+    active_player_count = participation['active_player_count'] or 0
+
+    return {
+        'leaderboard': leaderboard,
+        'attendance': attendance,
+        'completed_games': completed_games,
+        'attendance_total_games': attendance_total_games,
+        'average_players_per_game': round(appearance_count / game_count, 1) if game_count else 0.0,
+        'average_games_per_player': round(appearance_count / active_player_count, 1) if active_player_count else 0.0
+    }
+
+
+@app.route('/leaderboard/all-time')
+def all_time_leaderboard():
+    with get_db() as conn:
+        data = build_all_time_leaderboard_data(conn)
+    return render_template('leaderboard_all_time.html', **data)
+
 
 @app.route('/players/<int:player_id>/stats')
 def player_stats(player_id):
-    from datetime import datetime
-    current_year = datetime.now().year
-
     with get_db() as conn:
+        current_year = get_requested_season_year(conn)
         player = conn.execute('SELECT id, name FROM players WHERE id = ?', (player_id,)).fetchone()
         if not player:
             return "Player not found", 404
@@ -3478,14 +3806,20 @@ def edit_game(game_id):
             notes = request.form.get('notes', '')
             team1_score = request.form.get('team1_score', None)
             team2_score = request.form.get('team2_score', None)
-            is_abandoned = 1 if request.form.get('is_abandoned') == 'on' else 0
+            game_status = request.form.get('game_status')
+            if game_status == 'not_played':
+                is_abandoned = 2
+            elif game_status == 'abandoned' or request.form.get('is_abandoned') == 'on':
+                is_abandoned = 1
+            else:
+                is_abandoned = 0
             
             # Convert empty strings to None for database
             team1_score = int(team1_score) if team1_score else None
             team2_score = int(team2_score) if team2_score else None
 
-            # Abandoned matches do not carry final scores
-            if is_abandoned:
+            # Matches that did not take place do not carry final scores.
+            if is_abandoned in (1, 2):
                 team1_score = None
                 team2_score = None
             
@@ -3519,7 +3853,8 @@ def create_game_score_share(game_id):
         if not game:
             return "Game not found", 404
         if game['is_abandoned']:
-            return "Cannot share the score of an abandoned game", 409
+            status_label = 'not played' if game['is_abandoned'] == 2 else 'abandoned'
+            return f"Cannot share the score of a {status_label} game", 409
         token = secrets.token_urlsafe(32)
         conn.execute(
             'INSERT INTO game_score_share_tokens (game_id, token) VALUES (?, ?) '
@@ -3542,7 +3877,8 @@ def shared_game_score(token):
         if not game:
             return "Not found", 404
         if game['is_abandoned']:
-            return "This game is abandoned; its score cannot be updated", 409
+            status_label = 'not played' if game['is_abandoned'] == 2 else 'abandoned'
+            return f"This game is {status_label}; its score cannot be updated", 409
 
         error = None
         scores = (game['team1_score'], game['team2_score'])
@@ -3574,17 +3910,23 @@ def shared_game_score(token):
 @app.route('/games/<int:game_id>/abandoned', methods=['POST'])
 @login_required
 def toggle_game_abandoned(game_id):
-    abandoned = 1 if request.form.get('abandoned') == '1' else 0
+    requested_status = request.form.get('status')
+    if requested_status == 'not_played':
+        game_status = 2
+    elif requested_status == 'abandoned' or request.form.get('abandoned') == '1':
+        game_status = 1
+    else:
+        game_status = 0
 
     with get_db() as conn:
-        if abandoned:
+        if game_status:
             conn.execute('''
                 UPDATE games
-                SET is_abandoned = 1,
+                SET is_abandoned = ?,
                     team1_score = NULL,
                     team2_score = NULL
                 WHERE id = ?
-            ''', (game_id,))
+            ''', (game_status, game_id))
         else:
             conn.execute('UPDATE games SET is_abandoned = 0 WHERE id = ?', (game_id,))
         conn.commit()
@@ -4187,7 +4529,7 @@ def stats_guide():
 @app.route('/stats/rankings')
 def rankings_timeline():
     import json
-    current_year = datetime.now().year
+    current_year = get_requested_season_year()
     player_limit_raw = request.args.get('player_limit', '10').strip().lower()
     player_limit_options = [5, 10, 15, 20]
     selected_player_limit = None
@@ -4340,7 +4682,7 @@ def rankings_timeline():
 def streak_timeline():
     import json
 
-    current_year = datetime.now().year
+    current_year = get_requested_season_year()
     player_limit_raw = request.args.get('player_limit', '10').strip().lower()
     player_limit_options = [5, 10, 15, 20]
     selected_player_limit = 10
@@ -4472,7 +4814,7 @@ def streak_timeline():
 
 @app.route('/stats/synergy')
 def synergy_matrix():
-    current_year = datetime.now().year
+    current_year = get_requested_season_year()
     player_limit_raw = request.args.get('player_limit', '10').strip().lower()
     min_games_raw = request.args.get('min_games', '2').strip()
 
@@ -4659,7 +5001,7 @@ def synergy_matrix():
 
 @app.route('/stats/rivals')
 def rival_matrix():
-    current_year = datetime.now().year
+    current_year = get_requested_season_year()
     player_limit_raw = request.args.get('player_limit', '10').strip().lower()
     min_games_raw = request.args.get('min_games', '2').strip()
 
@@ -4839,8 +5181,7 @@ def rival_matrix():
 
 @app.route('/stats/colors')
 def color_stats():
-    from datetime import datetime
-    current_year = datetime.now().year
+    current_year = get_requested_season_year()
     color_win_totals = {'pink_wins': 0, 'yellow_wins': 0, 'draws': 0}
     color_player_leaders = []
     top_pink_winner = None
@@ -4936,7 +5277,7 @@ def color_stats():
 
 @app.route('/stats/h2h')
 def head_to_head_stats():
-    current_year = datetime.now().year
+    current_year = get_requested_season_year()
     selected_a = request.args.get('a', type=int)
     selected_b = request.args.get('b', type=int)
 
@@ -5064,7 +5405,7 @@ def head_to_head_stats():
 
 @app.route('/stats/momentum')
 def stats_momentum():
-    current_year = datetime.now().year
+    current_year = get_requested_season_year()
 
     with get_db() as conn:
         payload = build_momentum_table(conn, current_year)
