@@ -20,6 +20,8 @@ This app helps you run weekly Wednesday football games:
 - `/admin/players`: Manage players and view attendance percentages.
 - `/players`: Public player list (name-only, no admin actions).
 - `/leaderboard`: Win/loss/draw leaderboard + attendance leaderboard.
+- `/leaderboard/all-time`: Forever leaderboard spanning every season.
+- `/seasons`: Browse the active season and archived season stats.
 - `/stats/goals`: All-time goals scored and conceded by each player's teams, combining pink and yellow appearances. These are team totals, not individual goals; abandoned games and games without both scores are excluded.
 - `/stats/matchups`: All-time teammate/opponent frequencies for a selected player, plus optional multi-player combinations. All selected players must be on the main player's team for "with", or the opposing team for "against"; extra players are allowed. Split-team appearances are reported separately. Percentages use the main player's completed games; abandoned games, missing scores and invalid team assignments are excluded.
 - `/import`: Import attendance from CSV.
@@ -39,7 +41,7 @@ Use this every week to avoid getting lost:
    - Auto balanced teams (`/games/<id>/teams`), or
    - Manual teams (`/games/<id>/teams/manual`).
 4. **After the match**, edit the game (`/games/<id>/edit`) and set the score.
-5. **If the game was cancelled/stopped**, mark it **abandoned** instead of entering scores.
+5. **If the pitch is unavailable and the match never takes place**, mark it **Not played**. Use **Abandoned** if a scheduled match is cancelled or stopped.
 6. **Check `/leaderboard`** to confirm wins/attendance updated.
 
 ---
@@ -48,9 +50,9 @@ Use this every week to avoid getting lost:
 
 ### A) Game statuses that matter
 
-- A game can be **normal** or **abandoned**.
-- Abandoned games are excluded from win and attendance stats.
-- If a game is marked abandoned, scores are cleared automatically.
+- A game can be **normal**, **Not played**, or **Abandoned**.
+- Not-played and abandoned games are excluded from win and attendance stats.
+- Marking either status clears the scores automatically.
 
 ### B) Attendance statuses
 
@@ -65,11 +67,11 @@ Only `playing` counts as attendance for percentage stats.
 
 Attendance uses this denominator:
 - all **past** games
-- that are **not abandoned**
+- that are **played** (not abandoned or not played)
 
 Formula:
 
-`attendance % = (player playing count / total past non-abandoned games) * 100`
+`attendance % = (player playing count / total past played games) * 100`
 
 So if someone didn’t play in one counted game, they won’t be 100%.
 
@@ -77,7 +79,14 @@ So if someone didn’t play in one counted game, they won’t be 100%.
 
 - Team generator uses players marked `playing` and balances by `skill_rating`.
 - Wins/losses/draws come from saved team assignments + final scores.
-- Leaderboard is filtered to the **current year**.
+- Leaderboard is filtered to the **active season**.
+
+### E) Season reset and archive
+
+- Open **Admin → Settings** and use **Season reset** when the season ends.
+- Enter the next season year and confirm.
+- The previous season is archived, but no games, attendance or team assignments are deleted.
+- Use `/seasons` to revisit any archived season's leaderboard and attendance stats.
 
 ---
 
@@ -93,7 +102,7 @@ So if someone didn’t play in one counted game, they won’t be 100%.
 
 ## 5) Safe admin habits
 
-- Prefer marking games **abandoned** over deleting historical data.
+- Prefer marking games **Not played** or **abandoned** over deleting historical data.
 - Avoid deleting players unless necessary (it removes related attendance records).
 - Use player aliases carefully for CSV import matching.
 - Back up `football.db` before major edits/imports.
@@ -104,8 +113,8 @@ So if someone didn’t play in one counted game, they won’t be 100%.
 
 - **Can’t access admin pages**: Log in at `/login`.
 - **Teams button not working**: Need at least 2 players marked `playing`.
-- **Stats look wrong**: Check if a game is accidentally marked abandoned.
-- **Attendance seems low**: Remember denominator is all past non-abandoned games.
+- **Stats look wrong**: Check if a game is accidentally marked abandoned or not played.
+- **Attendance seems low**: Remember the denominator excludes both statuses.
 - **Import didn’t map names**: Check player name/alias consistency.
 
 ---

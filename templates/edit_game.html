@@ -37,9 +37,14 @@
             <textarea id="notes" name="notes">{{ game.notes or '' }}</textarea>
         </div>
 
-        <div class="form-group" style="display: flex; align-items: center; gap: 10px;">
-            <input type="checkbox" id="is_abandoned" name="is_abandoned" {% if game.is_abandoned %}checked{% endif %} style="width: auto;">
-            <label for="is_abandoned" style="margin: 0;">Mark this match as abandoned (excluded from stats)</label>
+        <div class="form-group">
+            <label for="game_status">Game status</label>
+            <select id="game_status" name="game_status">
+                <option value="active" {% if not game.is_abandoned %}selected{% endif %}>Active</option>
+                <option value="not_played" {% if game.is_abandoned == 2 %}selected{% endif %}>Not played — pitch unavailable</option>
+                <option value="abandoned" {% if game.is_abandoned == 1 %}selected{% endif %}>Abandoned — match stopped or cancelled</option>
+            </select>
+            <p style="color: #7f8c8d; font-size: 14px; margin-top: 8px;">Not played and abandoned games are both excluded from stats, but remain visible in the admin history.</p>
         </div>
         
         <div class="score-inputs">
@@ -64,7 +69,7 @@
     <h2>Share final score entry</h2>
     <p>Anyone with this private link can enter or change this game's final score without logging in. Keep it with people you trust.</p>
     {% if game.is_abandoned %}
-    <p>Score entry is unavailable for abandoned games.</p>
+    <p>Score entry is unavailable for {{ 'not played' if game.is_abandoned == 2 else 'abandoned' }} games.</p>
     {% elif share_url %}
     <div class="form-group">
         <label for="score-share-link">Private link</label>

@@ -10,7 +10,35 @@
 
 <div class="card">
     <h1>⚙️ Settings</h1>
-    <p style="color: #7f8c8d;">Configure app notifications and preferences</p>
+    <p style="color: #7f8c8d;">Configure app notifications, preferences and the active season</p>
+</div>
+
+{% if season_reset %}
+<div class="alert alert-success">
+    Season {{ season_reset }} is ready. Previous season results remain available in the <a href="{{ url_for('seasons') }}">season archive</a>.
+</div>
+{% endif %}
+{% if season_error %}
+<div class="alert alert-error">{{ season_error }}</div>
+{% endif %}
+
+<div class="card" style="border-top: 5px solid #e91e63;">
+    <h2>🏁 Season reset</h2>
+    <p style="color: #7f8c8d; max-width: 720px;">
+        The active season controls the leaderboard and season stats. Resetting does not delete games, attendance or team assignments:
+        it archives {{ active_season_year }} and starts a clean stats view for the next year.
+    </p>
+    <p style="font-weight: 700; margin: 16px 0;">Active season: <span style="color: #e91e63;">{{ active_season_year }}</span></p>
+    <form method="POST" action="{{ url_for('reset_season') }}" onsubmit="return confirm('Archive {{ active_season_year }} and start season ' + document.getElementById('season_year').value + '? Nothing will be deleted.');">
+        <label for="season_year" style="display: block; font-weight: 600; margin-bottom: 8px;">New season year</label>
+        <div style="display: flex; gap: 10px; align-items: end; flex-wrap: wrap;">
+            <input id="season_year" name="season_year" type="number" min="{{ active_season_year + 1 }}" max="2100" value="{{ next_season_year }}" required style="max-width: 220px;">
+            <button type="submit" class="btn btn-primary" style="background: #e91e63;">Archive and start season</button>
+        </div>
+    </form>
+    <p style="color: #7f8c8d; font-size: 14px; margin: 12px 0 0;">
+        Browse saved seasons any time from the <a href="{{ url_for('seasons') }}">season archive</a>.
+    </p>
 </div>
 
 <div class="card">

@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+
+{% block title %}Forever Leaderboard - Wednesday Night FC{% endblock %}
+
+{% block content %}
+<style>
+    .forever-hero {
+        background: #1f2937;
+        color: white;
+        border-left: 7px solid #f4c542;
+    }
+    .forever-hero p {
+        color: #d1d5db;
+        max-width: 720px;
+    }
+    .forever-table th,
+    .forever-table td {
+        font-variant-numeric: tabular-nums;
+    }
+    .forever-table td:not(:nth-child(2)),
+    .forever-table th:not(:nth-child(2)) {
+        text-align: center;
+    }
+</style>
+
+<div style="display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap;">
+    <a href="{{ url_for('leaderboard') }}" class="btn">Season Leaderboard</a>
+    <a href="{{ url_for('seasons') }}" class="btn">Season Archive</a>
+    <a href="{{ url_for('stats_goals') }}" class="btn" style="background: #117864;">All-Time Goals</a>
+</div>
+
+<div class="card forever-hero">
+    <h1>🏆 All-Time Leaderboard</h1>
+</div>
+
+<div class="card">
+    <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));">
+        <div class="stat">
+            <div class="stat-value" style="color: #f4c542;">{{ completed_games }}</div>
+            <div class="stat-label">Scored games included</div>
+        </div>
+        <div class="stat">
+            <div class="stat-value" style="color: #3498db;">{{ attendance_total_games }}</div>
+            <div class="stat-label">Attendance sessions included</div>
+        </div>
+        <div class="stat">
+            <div class="stat-value" style="color: #27ae60;">{{ leaderboard|length }}</div>
+            <div class="stat-label">Players with scored games</div>
+        </div>
+    </div>
+</div>
+
+<div class="card">
+    <h2>Lifetime results</h2>
+    {% if leaderboard %}
+    <table class="forever-table">
+        <thead>
+            <tr>
+                <th style="width: 60px;">Rank</th>
+                <th>Player</th>
+                <th>Wins</th>
+                <th>Draws</th>
+                <th>Losses</th>
+                <th>Games</th>
+                <th>Win %</th>
+                <th>Non-loss %</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for player in leaderboard %}
+            <tr>
+                <td>
+                    {% if loop.index == 1 %}🥇{% elif loop.index == 2 %}🥈{% elif loop.index == 3 %}🥉{% else %}#{{ loop.index }}{% endif %}
+                </td>
+                <td style="text-align: left;"><strong>{{ player.name|name_initial }}</strong></td>
+                <td><span class="badge badge-success">{{ player.wins }}</span></td>
+                <td><span class="badge" style="background: #95a5a6;">{{ player.draws }}</span></td>
+                <td><span class="badge badge-danger">{{ player.losses }}</span></td>
+                <td>{{ player.total_games }}</td>
+                <td><strong style="color: #3498db;">{{ player.win_percentage }}%</strong></td>
+                <td><strong style="color: #27ae60;">{{ player.non_loss_percentage }}%</strong></td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p>No scored games yet. The first completed game will start the forever leaderboard.</p>
+    {% endif %}
+</div>
+
+<div class="card">
+    <h2>Lifetime attendance</h2>
+    {% if attendance %}
+    <table class="forever-table">
+        <thead>
+            <tr>
+                <th style="width: 60px;">Rank</th>
+                <th>Player</th>
+                <th>Games played</th>
+                <th>Attendance %</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for player in attendance %}
+            <tr>
+                <td>{% if loop.index == 1 %}🥇{% elif loop.index == 2 %}🥈{% elif loop.index == 3 %}🥉{% else %}#{{ loop.index }}{% endif %}</td>
+                <td style="text-align: left;"><strong>{{ player.name|name_initial }}</strong></td>
+                <td><span class="badge" style="background: #3498db;">{{ player.games_played }}</span></td>
+                <td>
+                    {% if player.attendance_rate >= 75 %}
+                    <span class="badge badge-success">{{ player.attendance_rate }}%</span>
+                    {% elif player.attendance_rate >= 50 %}
+                    <span class="badge badge-warning">{{ player.attendance_rate }}%</span>
+                    {% else %}
+                    <span class="badge badge-danger">{{ player.attendance_rate }}%</span>
+                    {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p>No attendance data recorded yet.</p>
+    {% endif %}
+</div>
+{% endblock %}
