@@ -21,6 +21,9 @@
 {% if season_error %}
 <div class="alert alert-error">{{ season_error }}</div>
 {% endif %}
+{% if score_error %}
+<div class="alert alert-error">{{ score_error }}</div>
+{% endif %}
 
 <div class="card" style="border-top: 5px solid #e91e63;">
     <h2>🏁 Season reset</h2>
@@ -38,6 +41,32 @@
     </form>
     <p style="color: #7f8c8d; font-size: 14px; margin: 12px 0 0;">
         Browse saved seasons any time from the <a href="{{ url_for('seasons') }}">season archive</a>.
+    </p>
+</div>
+
+<div class="card" style="border-top: 5px solid #3498db;">
+    <h2>📈 Recalculate player scores</h2>
+    <p style="color: #7f8c8d; max-width: 720px;">
+        Create a new 1–5 balancing score from completed wins, losses, draws, and games played.
+        Previous season scores remain available for review.
+    </p>
+    <form method="POST" action="{{ url_for('recalculate_player_scores_route') }}"
+          onsubmit="return confirm('Create new player scores for the selected target season? Previous season scores will be preserved.');">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+        <div style="display: flex; gap: 10px; align-items: end; flex-wrap: wrap;">
+            <div>
+                <label for="source_season_year" style="display: block; font-weight: 600; margin-bottom: 8px;">Source season</label>
+                <input id="source_season_year" name="source_season_year" type="number" min="2000" max="2100" value="{{ active_season_year }}" required style="max-width: 180px;">
+            </div>
+            <div>
+                <label for="target_season_year" style="display: block; font-weight: 600; margin-bottom: 8px;">Target season</label>
+                <input id="target_season_year" name="target_season_year" type="number" min="{{ active_season_year + 1 }}" max="2100" value="{{ next_season_year }}" required style="max-width: 180px;">
+            </div>
+            <button type="submit" class="btn btn-primary">Recalculate scores</button>
+        </div>
+    </form>
+    <p style="color: #7f8c8d; font-size: 14px; margin: 12px 0 0;">
+        <a href="{{ url_for('admin_player_scores', year=active_season_year) }}">Review saved score history</a>
     </p>
 </div>
 

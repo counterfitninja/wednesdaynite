@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+
+{% block title %}Player Scores - Wednesday Night FC{% endblock %}
+
+{% block content %}
+<div style="display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap;">
+    <a href="{{ url_for('admin_settings') }}" class="btn">← Back to Settings</a>
+    <a href="{{ url_for('admin_players') }}" class="btn">Players</a>
+</div>
+
+<div class="card">
+    <h1>📈 Player scores</h1>
+    <p style="color: #7f8c8d;">
+        Review the season snapshot used for team balancing. Previous snapshots remain unchanged.
+    </p>
+</div>
+
+{% if error %}
+<div class="alert alert-error">{{ error }}</div>
+{% endif %}
+
+{% if summary %}
+<div class="card">
+    <h2>Recalculation summary</h2>
+    <p>
+        Source season <strong>{{ summary.source_season_year }}</strong>
+        → target season <strong>{{ summary.target_season_year }}</strong>
+    </p>
+    <div class="stats-grid">
+        <div><strong>{{ summary.eligible_games }}</strong><span>Eligible games</span></div>
+        <div><strong>{{ summary.skipped_games }}</strong><span>Skipped games</span></div>
+        <div><strong>{{ summary.players_recalculated }}</strong><span>Recalculated</span></div>
+        <div><strong>{{ summary.players_carried_forward }}</strong><span>Carried forward</span></div>
+    </div>
+</div>
+{% endif %}
+
+<div class="card">
+    <h2>Season snapshots</h2>
+    {% if rows %}
+    <div style="overflow-x: auto;">
+        <table>
+            <thead>
+                <tr>
+                    <th>Player</th>
+                    <th>Season</th>
+                    <th>Source</th>
+                    <th>Games</th>
+                    <th>Wins</th>
+                    <th>Losses</th>
+                    <th>Draws</th>
+                    <th>Previous</th>
+                    <th>New score</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in rows %}
+                <tr>
+                    <td>{{ row.name }}</td>
+                    <td>{{ row.season_year }}</td>
+                    <td>{{ row.source|replace('_', ' ')|title }}</td>
+                    <td>{{ row.games_played }}</td>
+                    <td>{{ row.wins }}</td>
+                    <td>{{ row.losses }}</td>
+                    <td>{{ row.draws }}</td>
+                    <td>{{ row.previous_rating }}</td>
+                    <td><strong>{{ row.rating }}/5</strong></td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p>No player score snapshots have been calculated yet.</p>
+    {% endif %}
+</div>
+{% endblock %}

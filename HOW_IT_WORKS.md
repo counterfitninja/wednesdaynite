@@ -22,6 +22,7 @@ This app helps you run weekly Wednesday football games:
 - `/leaderboard`: Win/loss/draw leaderboard + attendance leaderboard.
 - `/leaderboard/all-time`: Forever leaderboard spanning every season.
 - `/seasons`: Browse the active season and archived season stats.
+- `/admin/player-scores`: Review private season-based player rating snapshots.
 - `/stats/goals`: All-time goals scored and conceded by each player's teams, combining pink and yellow appearances. These are team totals, not individual goals; abandoned games and games without both scores are excluded.
 - `/stats/matchups`: All-time teammate/opponent frequencies for a selected player, plus optional multi-player combinations. All selected players must be on the main player's team for "with", or the opposing team for "against"; extra players are allowed. Split-team appearances are reported separately. Percentages use the main player's completed games; abandoned games, missing scores and invalid team assignments are excluded.
 - `/import`: Import attendance from CSV.
@@ -87,6 +88,22 @@ So if someone didn’t play in one counted game, they won’t be 100%.
 - Enter the next season year and confirm.
 - The previous season is archived, but no games, attendance or team assignments are deleted.
 - Use `/seasons` to revisit any archived season's leaderboard and attendance stats.
+
+### F) Recalculate player scores for the next season
+
+- After the season ends, open **Admin → Settings → Recalculate player scores**.
+- Select the source season and the later target season, then confirm.
+- Only completed games with final scores and valid team assignments count.
+  Abandoned, not-played, incomplete, and invalid-assignment records are excluded.
+- Wins and losses move the rating away from the midpoint; games played moderate
+  the effect so a small sample does not cause an extreme change. Draws count as
+  games played but are neither wins nor losses.
+- Ratings stay on the existing **1–5** scale. The previous season's rating is
+  never overwritten; use `/admin/player-scores` to compare snapshots.
+- A player with no eligible games carries forward their current rating and is
+  marked for administrator review.
+- Repeating a calculation for the same target season replaces only that
+  target-season snapshot.
 
 ---
 
