@@ -13,6 +13,7 @@ Simple Flask app for managing weekly casual football games:
 - SQLite (local file DB)
 - Server-rendered HTML templates (Jinja)
 - Optional Gunicorn for deployment
+- Browser-based image text extraction where supported; the server does not run OCR models.
 
 ## Prerequisites
 - Python 3.10+ (recommended)
@@ -46,6 +47,11 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
+The application removes known EasyOCR/Torch model-cache directories at startup. The
+next dependency installation will not reinstall those packages because they are no
+longer listed in `requirements.txt`. If the server environment already has the old
+packages installed, remove them once with `pip uninstall -y easyocr torch torchvision`.
+
 4. Set environment variables (recommended):
 
 ```powershell
@@ -67,6 +73,14 @@ If you want to run closer to deployment behavior:
 ```powershell
 pip install gunicorn
 gunicorn app:app --bind 0.0.0.0:5000
+```
+
+## Running Tests
+
+Run the isolated regression suite from the repository root:
+
+```powershell
+pytest
 ```
 
 ## Environment Variables
@@ -140,11 +154,27 @@ gunicorn app:app --bind 0.0.0.0:5000
 - `/stats/goals` — all-time goals scored and conceded by each player's teams, combining both team colours (not individual goals), plus the number of games included; excludes abandoned games and games without both scores
 - `/stats/matchups` — pick a main player to see all-time with/against frequencies for each other player; optionally select a combination that must all be teammates or all opponents in the same match (extra players are allowed). Shows split combinations separately and percentages of the main player's completed games; excludes abandoned games, missing scores and invalid team assignments
 - `/import` — CSV import page
+- `/share-import` — browser-side image/text attendance import
 - `/healthz` or `/status` — health/version check
 
 Season stats use the active season selected in Admin → Settings. Starting a new season archives the previous year without deleting games, attendance or team assignments. Archived seasons remain available from `/seasons`.
 
 The footer and health endpoints show release version `2026.10.15.1` followed by the app's startup timestamp. The service worker refreshes old app caches and loads pages from the network so a cached homepage cannot hide a deployed update.
+
+### Security and data-safety behavior
+
+- All state-changing requests require a session-bound CSRF token; AJAX mutations
+	send the token in the request body or `X-CSRFToken` header.
+- Administrative mutations require login. Team pages are readable without login,
+	but team generation and regeneration require an authenticated POST.
+- Uploads and CSV imports are size-bounded and validated before processing. Failed
+	asset replacements preserve the previous valid file, and import failures use
+	generic messages without exposing parser or database details.
+- `/healthz` and `/status` return only `status` and `build_version`; database
+	failure returns a non-sensitive `503` degraded response.
+- SQLite connections enable foreign keys. Before destructive changes, back up
+	`football.db`; player merge/delete operations must preserve or explicitly
+	reconcile attendance, teams, payments, and share-token relationships.
 
 ## Data Backup & Restore
 ### Backup (recommended before major admin changes)

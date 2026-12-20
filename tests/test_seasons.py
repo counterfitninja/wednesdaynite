@@ -22,10 +22,18 @@ class SeasonArchiveTests(unittest.TestCase):
         self.client = stats_app.app.test_client()
         with self.client.session_transaction() as session:
             session['logged_in'] = True
+            session['_csrf_token'] = 'season-test-token'
 
     def cleanup_db(self):
         gc.collect()
         self.db_dir.cleanup()
+
+    def post_with_csrf(self, url, data=None):
+        return self.client.post(
+            url,
+            data=data,
+            headers={'X-CSRFToken': 'season-test-token'},
+        )
 
     def add_player(self, name):
         with stats_app.get_db() as conn:
@@ -68,7 +76,7 @@ class SeasonArchiveTests(unittest.TestCase):
             )
 
         next_year = active_year + 1
-        response = self.client.post(
+        response = self.post_with_csrf(
             '/admin/seasons/reset',
             data={'season_year': str(next_year)}
         )
@@ -124,7 +132,7 @@ class SeasonArchiveTests(unittest.TestCase):
                 ).fetchone()['value']
             )
 
-        response = self.client.post(
+        response = self.post_with_csrf(
             '/admin/seasons/reset',
             data={'season_year': str(active_year)}
         )
@@ -207,7 +215,7 @@ class SeasonArchiveTests(unittest.TestCase):
             scores=(3, 1)
         )
 
-        response = self.client.post(
+        response = self.post_with_csrf(
             f'/games/{game_id}/abandoned',
             data={'status': 'not_played'}
         )
@@ -235,7 +243,7 @@ class SeasonArchiveTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(contexts[0]['total_games'], 0)
 
-        response = self.client.post(
+        response = self.post_with_csrf(
             f'/games/{game_id}/abandoned',
             data={'status': 'active'}
         )

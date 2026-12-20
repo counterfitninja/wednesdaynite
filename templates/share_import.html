@@ -67,6 +67,7 @@
 <div class="card">
     <h2>1) Upload or Receive Image</h2>
     <form method="POST" enctype="multipart/form-data">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="game_id" value="{{ selected_game_id or '' }}">
         <div class="form-group">
             <label for="image">Player List Image</label>
@@ -97,13 +98,16 @@
     <div class="card">
         <h2>3) Prepare Attendance</h2>
         <div class="text-actions">
+            <button type="button" id="extract-btn" class="btn">Extract From Image</button>
             <button type="button" id="extract-text-btn" class="btn" style="background: #607d8b;">Extract From Text</button>
             <button type="button" id="clear-btn" class="btn" style="background: #7f8c8d;">Clear</button>
         </div>
 
+        <p style="color: #7f8c8d; font-size: 0.9em; margin-bottom: 12px;">Image extraction runs in your browser. If it is unavailable, paste the player names into the text box instead.</p>
         <div id="extract-status" style="display: none; margin-bottom: 12px; padding: 10px; border-radius: 4px;"></div>
 
         <form method="POST" id="attendance-form" action="{% if selected_game_id %}/games/{{ selected_game_id }}/bulk-attendance{% else %}#{% endif %}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
             <div class="form-group">
                 <label for="game_id">Game</label>
                 <select id="game_id" required>
@@ -132,9 +136,11 @@
 (function() {
     const gameSelect = document.getElementById('game_id');
     const attendanceForm = document.getElementById('attendance-form');
+    const image = document.getElementById('shared-image');
     const sharedText = document.getElementById('text');
     const playersTextarea = document.getElementById('players_text');
     const extractStatus = document.getElementById('extract-status');
+    const extractBtn = document.getElementById('extract-btn');
     const extractTextBtn = document.getElementById('extract-text-btn');
     const clearBtn = document.getElementById('clear-btn');
 
@@ -236,6 +242,53 @@
         playersTextarea.value = merged.join('\n');
     }
 
+    async function extractFromImage() {
+        if (!image) {
+            showStatus('No image loaded yet. Upload or share one first.', 'error');
+            return;
+        }
+
+        if (!('TextDetector' in window)) {
+            showStatus('Browser image extraction is not supported here. Paste the player names into the shared text box instead.', 'error');
+            return;
+        }
+
+        extractBtn.disabled = true;
+        showStatus('Extracting text from image...', 'ok');
+
+        try {
+            const detector = new TextDetector();
+            const bitmap = await createImageBitmap(image);
+            const blocks = await detector.detect(bitmap);
+            const rawLines = [];
+
+            blocks.forEach(block => {
+                if (Array.isArray(block.lines) && block.lines.length) {
+                    block.lines.forEach(line => {
+                        if (line.rawValue) {
+                            rawLines.push(line.rawValue);
+                        }
+                    });
+                } else if (block.rawValue) {
+                    rawLines.push(block.rawValue);
+                }
+            });
+
+            const names = extractNamesFromText(rawLines.join('\n'));
+            if (!names.length) {
+                showStatus('No clear names found. Try a tighter crop or better contrast image.', 'error');
+                return;
+            }
+
+            mergeIntoTextarea(names);
+            showStatus(`Extracted ${names.length} names.`, 'ok');
+        } catch (error) {
+            showStatus(`Browser image extraction failed (${error.message}). Paste the player names into the shared text box instead.`, 'error');
+        } finally {
+            extractBtn.disabled = false;
+        }
+    }
+
     function extractFromSharedText() {
         const names = extractNamesFromText(sharedText.value);
         if (!names.length) {
@@ -253,6 +306,7 @@
     }
 
     gameSelect.addEventListener('change', updateAttendanceAction);
+    extractBtn.addEventListener('click', extractFromImage);
     extractTextBtn.addEventListener('click', extractFromSharedText);
     clearBtn.addEventListener('click', clearNames);
 

@@ -1,26 +1,72 @@
-from flask import Flask, render_template, request, redirect, url_for, jsonify, session, make_response
+from flask import Flask, render_template, request, redirect, url_for, jsonify, session, make_response, abort
 import sqlite3
 from datetime import datetime, timedelta
 import os
 import random
 import secrets
 import base64
+import hashlib
 import re
+import logging
+import shutil
+import tempfile
+from contextlib import contextmanager
 from functools import wraps
 import html
 from io import BytesIO, StringIO
 import csv
 import io
 import json
-import logging
 import urllib.error
 import urllib.parse
 import urllib.request
+from urllib.parse import urlparse
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
+
+def cleanup_removed_ocr_artifacts():
+    """Remove model caches left by the retired server-side OCR feature."""
+    home = os.path.expanduser('~')
+    cache_roots = {
+        os.path.join(home, '.EasyOCR'),
+        os.path.join(home, '.cache', 'easyocr'),
+        os.path.join(home, '.cache', 'torch'),
+        os.path.join(os.getcwd(), '.EasyOCR'),
+        os.path.join(os.getcwd(), '.cache', 'easyocr'),
+        os.path.join(os.getcwd(), '.cache', 'torch'),
+    }
+
+    for cache_path in cache_roots:
+        if not os.path.isdir(cache_path):
+            continue
+        try:
+            shutil.rmtree(cache_path)
+            logging.getLogger(__name__).info('Removed retired OCR cache: %s', cache_path)
+        except OSError:
+            logging.getLogger(__name__).warning(
+                'Could not remove retired OCR cache: %s', cache_path, exc_info=True
+            )
+
+
+cleanup_removed_ocr_artifacts()
+
 app = Flask(__name__)
+configured_secret = os.environ.get('SECRET_KEY')
+if not configured_secret and os.environ.get('WEBSITE_INSTANCE_ID'):
+    raise ValueError('SECRET_KEY environment variable must be set in Azure')
+app.secret_key = configured_secret or 'change-this-to-something-secure-in-production'
+csrf_serializer = URLSafeTimedSerializer(app.secret_key, salt='wnfc-csrf')
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SECURE'] = bool(os.environ.get('WEBSITE_INSTANCE_ID'))
+app.config['MAX_CONTENT_LENGTH'] = MAX_SHARED_IMAGE_BYTES if 'MAX_SHARED_IMAGE_BYTES' in globals() else 8 * 1024 * 1024
 logger = logging.getLogger(__name__)
-app.secret_key = os.environ.get('SECRET_KEY', 'change-this-to-something-secure-in-production')
+log_level = os.environ.get('LOG_LEVEL', 'INFO').upper()
+logging.basicConfig(level=log_level, force=True)
+logger.setLevel(log_level)
+logger.propagate = True
+logger.info('Application logging initialized: logger=%s level=%s', __name__, log_level)
 # Keep admin sessions alive longer by default; can be overridden via env var.
 session_lifetime_days = int(os.environ.get('SESSION_LIFETIME_DAYS', '180'))
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=session_lifetime_days)
@@ -69,8 +115,8 @@ def inject_build_version():
             target = latest_pending if latest_pending else latest_completed
             if target:
                 final_score_game_id = target['id']
-    except Exception as exc:
-        print(f"DEBUG - final score lookup failed: {exc}")
+    except Exception:
+        logger.exception('Final score lookup failed')
 
     return {
         'build_version': BUILD_VERSION,
@@ -583,7 +629,29 @@ def stats_balance():
 @app.route('/healthz')
 @app.route('/status')
 def healthcheck():
-    return {'status': 'ok', 'build_version': BUILD_VERSION, 'host': HOST, 'port': PORT}
+    try:
+        with get_db() as conn:
+            conn.execute('SELECT 1').fetchone()
+    except sqlite3.Error:
+        logger.warning('Health check failed: database unavailable')
+        return {'status': 'degraded', 'build_version': BUILD_VERSION}, 503
+    return {'status': 'ok', 'build_version': BUILD_VERSION}
+
+
+@app.errorhandler(403)
+def forbidden(_error):
+    return render_template('error.html', status_code=403, message='This request is not allowed.'), 403
+
+
+@app.errorhandler(404)
+def not_found(_error):
+    return render_template('error.html', status_code=404, message='The requested page was not found.'), 404
+
+
+@app.errorhandler(500)
+def internal_error(_error):
+    logger.exception('Unhandled application error')
+    return render_template('error.html', status_code=500, message='Something went wrong. Please try again.'), 500
 
 @app.template_filter('ukdate')
 def format_uk_date(date_string):
@@ -617,6 +685,72 @@ def login_required(f):
         return f(*args, **kwargs)
     return decorated_function
 
+
+def is_safe_next_url(target):
+    if not target:
+        return False
+    parsed = urlparse(target)
+    return not parsed.scheme and not parsed.netloc and target.startswith('/') and not target.startswith('//')
+
+
+def safe_local_referrer(default_endpoint):
+    referrer = request.referrer
+    return referrer if is_safe_next_url(referrer) else url_for(default_endpoint)
+
+
+def get_csrf_token():
+    token = session.get('_csrf_token')
+    if not token:
+        token = csrf_serializer.dumps(secrets.token_urlsafe(32))
+        session['_csrf_token'] = token
+    return token
+
+
+@app.context_processor
+def inject_security_context():
+    return {'csrf_token': get_csrf_token}
+
+
+def csrf_fingerprint(value):
+    """Return a safe short identifier for comparing CSRF values in logs."""
+    if not value:
+        return '-'
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()[:12]
+
+
+@app.before_request
+def validate_csrf_for_state_changes():
+    if request.method not in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+        return None
+    form_token = request.form.get('_csrf_token')
+    header_token = request.headers.get('X-CSRFToken')
+    supplied = form_token or header_token
+    expected = session.get('_csrf_token')
+    source = 'form' if form_token else 'header' if header_token else 'missing'
+    valid = bool(expected and supplied and secrets.compare_digest(supplied, expected))
+    validation = 'session-match' if valid else 'session-mismatch'
+    logger.info(
+        'CSRF request: method=%s path=%s source=%s valid=%s validation=%s '
+        'supplied_fp=%s expected_fp=%s supplied_len=%s expected_len=%s logged_in=%s',
+        request.method,
+        request.path,
+        source,
+        valid,
+        validation,
+        csrf_fingerprint(supplied),
+        csrf_fingerprint(expected),
+        len(supplied) if supplied else 0,
+        len(expected) if expected else 0,
+        bool(session.get('logged_in')),
+    )
+    if not valid:
+        logger.warning(
+            'CSRF validation failed: method=%s path=%s source=%s validation=%s',
+            request.method, request.path, source, validation,
+        )
+        abort(403)
+    return None
+
 # Use /home directory in Azure Web Apps for persistent storage
 if os.environ.get('WEBSITE_INSTANCE_ID'):
     # Running in Azure
@@ -625,10 +759,19 @@ else:
     # Running locally
     DATABASE = 'football.db'
 
+@contextmanager
 def get_db():
     conn = sqlite3.connect(DATABASE)
     conn.row_factory = sqlite3.Row
-    return conn
+    conn.execute('PRAGMA foreign_keys = ON')
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def get_bool_setting(conn, key, default=False):
@@ -703,6 +846,14 @@ def get_available_season_years(conn):
 
 
 MAX_SHARED_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_IMPORT_BYTES = 4 * 1024 * 1024
+MAX_IMPORT_ROWS = 500
+MAX_IMPORT_FIELD_LENGTH = 160
+NAME_STOP_WORDS = {
+    'yes', 'no', 'maybe', 'responded', 'response', 'responses', 'poll', 'vote', 'votes',
+    'in', 'out', 'playing', 'not playing', 'available', 'unavailable', 'attending',
+    'players', 'player', 'list', 'wednesday', 'night', 'fc', 'team', 'teams'
+}
 
 
 def image_file_to_data_url(file_storage):
@@ -719,7 +870,7 @@ def image_file_to_data_url(file_storage):
         with Image.open(BytesIO(raw_bytes)) as image:
             image = image.convert('RGB')
 
-            # Keep OCR quick on mobile by limiting very large images.
+            # Keep browser-side extraction quick on mobile by limiting very large images.
             max_side = 1800
             if max(image.size) > max_side:
                 image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
@@ -950,11 +1101,6 @@ def save_custom_shield(upload_file):
 
     os.makedirs(_wall_asset_dir(), exist_ok=True)
 
-    for existing in ('custom_shield.png', 'custom_shield.svg'):
-        existing_path = os.path.join(_wall_asset_dir(), existing)
-        if os.path.exists(existing_path):
-            os.remove(existing_path)
-
     upload_file.stream.seek(0)
     payload = upload_file.stream.read()
     if len(payload) > CUSTOM_SHIELD_MAX_BYTES:
@@ -966,11 +1112,18 @@ def save_custom_shield(upload_file):
         except UnicodeDecodeError:
             return False, 'Invalid SVG file encoding.'
 
-        if '<svg' not in decoded.lower():
+        lowered = decoded.lower()
+        if '<svg' not in lowered or any(token in lowered for token in ('<script', ' onload=', ' onclick=', 'javascript:')):
             return False, 'Invalid SVG file content.'
 
-        with open(os.path.join(_wall_asset_dir(), 'custom_shield.svg'), 'w', encoding='utf-8') as shield_file:
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.svg', dir=_wall_asset_dir(), delete=False) as shield_file:
             shield_file.write(decoded)
+            temp_path = shield_file.name
+        target_path = os.path.join(_wall_asset_dir(), 'custom_shield.svg')
+        os.replace(temp_path, target_path)
+        old_png = os.path.join(_wall_asset_dir(), 'custom_shield.png')
+        if os.path.exists(old_png):
+            os.remove(old_png)
         return True, 'Custom shield uploaded.'
 
     try:
@@ -982,7 +1135,13 @@ def save_custom_shield(upload_file):
 
         max_dimension = 2400
         processed.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
-        processed.save(os.path.join(_wall_asset_dir(), 'custom_shield.png'), format='PNG')
+        with tempfile.NamedTemporaryFile(suffix='.png', dir=_wall_asset_dir(), delete=False) as output_file:
+            temp_path = output_file.name
+        processed.save(temp_path, format='PNG')
+        os.replace(temp_path, os.path.join(_wall_asset_dir(), 'custom_shield.png'))
+        old_svg = os.path.join(_wall_asset_dir(), 'custom_shield.svg')
+        if os.path.exists(old_svg):
+            os.remove(old_svg)
         return True, 'Custom shield uploaded.'
     except UnidentifiedImageError:
         return False, 'Invalid image file. Please upload a valid PNG/JPG/WEBP/SVG.'
@@ -1014,12 +1173,8 @@ def save_player_face(player_id, upload_file):
 
     os.makedirs(_face_storage_dir(), exist_ok=True)
 
-    for ext in ALLOWED_FACE_EXTENSIONS:
-        old_path = os.path.join(_face_storage_dir(), f'{player_id}.{ext}')
-        if os.path.exists(old_path):
-            os.remove(old_path)
-
     save_path = os.path.join(_face_storage_dir(), f'{player_id}.webp')
+    temp_path = None
 
     try:
         upload_file.stream.seek(0)
@@ -1030,10 +1185,19 @@ def save_player_face(player_id, upload_file):
                 processed = img.convert('RGB')
 
             processed.thumbnail((FACE_IMAGE_MAX_DIMENSION, FACE_IMAGE_MAX_DIMENSION), Image.Resampling.LANCZOS)
-            processed.save(save_path, format='WEBP', quality=FACE_IMAGE_WEBP_QUALITY, method=6)
+            with tempfile.NamedTemporaryFile(suffix='.webp', dir=_face_storage_dir(), delete=False) as output_file:
+                temp_path = output_file.name
+            processed.save(temp_path, format='WEBP', quality=FACE_IMAGE_WEBP_QUALITY, method=6)
+        os.replace(temp_path, save_path)
+        for ext in ALLOWED_FACE_EXTENSIONS:
+            old_path = os.path.join(_face_storage_dir(), f'{player_id}.{ext}')
+            if old_path != save_path and os.path.exists(old_path):
+                os.remove(old_path)
     except UnidentifiedImageError:
         return False, 'Invalid image file. Please upload a valid image.'
     except Exception:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
         return False, 'Could not process image. Please try a different file.'
 
     return True, 'Face image uploaded and optimized.'
@@ -1433,23 +1597,25 @@ init_db()
 def login():
     if request.method == 'POST':
         password = request.form.get('password')
-        # Debug logging
-        print(f"DEBUG - Entered password length: {len(password) if password else 0}")
-        print(f"DEBUG - Expected password length: {len(ADMIN_PASSWORD) if ADMIN_PASSWORD else 0}")
-        print(f"DEBUG - Password match: {password == ADMIN_PASSWORD}")
-        
         if password == ADMIN_PASSWORD:
+            session.clear()
             session.permanent = True
             session['logged_in'] = True
-            next_url = request.args.get('next', url_for('admin'))
+            get_csrf_token()
+            logger.info('Authentication event: event=login outcome=success')
+            requested_next = request.args.get('next')
+            next_url = requested_next if is_safe_next_url(requested_next) else url_for('admin')
             return redirect(next_url)
         else:
+            logger.info('Authentication event: event=login outcome=failure')
             return render_template('login.html', error='Incorrect password')
     return render_template('login.html')
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
     session.pop('logged_in', None)
+    session.pop('_csrf_token', None)
+    logger.info('Authentication event: event=logout outcome=success')
     return redirect(url_for('index'))
 
 
@@ -1554,7 +1720,8 @@ def index():
     offset = (page - 1) * per_page
     
     with get_db() as conn:
-        # Auto-create next Wednesday game if it doesn't exist
+        # Auto-create next Wednesday game if it doesn't exist. This is retained
+        # for the established weekly workflow; reads never create arbitrary games.
         today = datetime.now()
         days_until_wednesday = (2 - today.weekday()) % 7  # 2 = Wednesday (0=Monday)
         if days_until_wednesday == 0 and today.hour >= 21:  # After 9pm Wednesday, create next week
@@ -1574,18 +1741,50 @@ def index():
             conn.commit()
         
         total_games = conn.execute('SELECT COUNT(*) as count FROM games').fetchone()['count']
+        next_game = conn.execute('''
+            SELECT * FROM games
+            WHERE date >= date('now')
+                AND (is_abandoned IS NULL OR is_abandoned = 0)
+            ORDER BY date ASC
+            LIMIT 1
+        ''').fetchone()
+        next_game_summary = None
+        if next_game:
+            summary = conn.execute('''
+                SELECT
+                    COUNT(CASE WHEN a.status = 'playing' THEN 1 END) AS playing_count,
+                    COUNT(CASE WHEN a.status = 'maybe' THEN 1 END) AS maybe_count,
+                    COUNT(CASE WHEN a.status = 'playing' AND COALESCE(a.paid, 0) = 1 THEN 1 END) AS paid_count
+                FROM attendance a
+                WHERE a.game_id = ?
+            ''', (next_game['id'],)).fetchone()
+            next_game_summary = {
+                'id': next_game['id'],
+                'date': next_game['date'],
+                'location': next_game['location'],
+                'playing_count': summary['playing_count'] or 0,
+                'maybe_count': summary['maybe_count'] or 0,
+                'paid_count': summary['paid_count'] or 0,
+            }
         games = conn.execute(
             'SELECT * FROM games ORDER BY date DESC LIMIT ? OFFSET ?',
             (per_page, offset)
         ).fetchall()
         
+        game_ids = [game['id'] for game in games]
+        attendance_by_game = {}
+        if game_ids:
+            placeholders = ','.join('?' for _ in game_ids)
+            attendance_rows = conn.execute(f'''
+                SELECT game_id, COUNT(*) AS count
+                FROM attendance
+                WHERE status = 'playing' AND game_id IN ({placeholders})
+                GROUP BY game_id
+            ''', game_ids).fetchall()
+            attendance_by_game = {row['game_id']: row['count'] for row in attendance_rows}
+
         game_data = []
         for game in games:
-            attendance = conn.execute('''
-                SELECT COUNT(*) as count 
-                FROM attendance 
-                WHERE game_id = ? AND status = 'playing'
-            ''', (game['id'],)).fetchone()
             
             # Safely get score fields (may not exist in older databases)
             try:
@@ -1600,7 +1799,7 @@ def index():
                 'date': game['date'],
                 'location': game['location'],
                 'notes': game['notes'],
-                'players_count': attendance['count'] if attendance else 0,
+                'players_count': attendance_by_game.get(game['id'], 0),
                 'team1_score': team1_score,
                 'team2_score': team2_score,
                 'is_abandoned': game['is_abandoned'] if 'is_abandoned' in game.keys() else 0,
@@ -1624,6 +1823,7 @@ def index():
         page=page,
         has_prev=has_prev,
         has_next=has_next
+        ,next_game=next_game_summary
     )
 
 @app.route('/admin')
@@ -1687,10 +1887,13 @@ def admin_games():
                 (per_page, offset)
             ).fetchall()
         
-        game_data = []
-        for game in games:
-            attendance = conn.execute('''
+        game_ids = [game['id'] for game in games]
+        attendance_by_game = {}
+        if game_ids:
+            placeholders = ','.join('?' for _ in game_ids)
+            attendance_rows = conn.execute(f'''
                 SELECT
+                    a.game_id,
                     COUNT(*) as players_count,
                     SUM(CASE
                         WHEN COALESCE(p.payment_exempt, 0) = 0
@@ -1699,8 +1902,14 @@ def admin_games():
                     END) as unpaid_count
                 FROM attendance a
                 JOIN players p ON p.id = a.player_id
-                WHERE a.game_id = ? AND a.status = 'playing'
-            ''', (game['id'],)).fetchone()
+                WHERE a.game_id IN ({placeholders}) AND a.status = 'playing'
+                GROUP BY a.game_id
+            ''', game_ids).fetchall()
+            attendance_by_game = {row['game_id']: row for row in attendance_rows}
+
+        game_data = []
+        for game in games:
+            attendance = attendance_by_game.get(game['id'])
             
             game_data.append({
                 'id': game['id'],
@@ -2701,6 +2910,7 @@ def help_page():
 
 
 @app.route('/stickers', methods=['GET', 'POST'])
+@login_required
 def stickers():
     if not stickers_enabled():
         return redirect(url_for('index'))
@@ -2746,6 +2956,7 @@ def stickers():
 
 
 @app.route('/stickers/open', methods=['POST'])
+@login_required
 def open_sticker_packet():
     if not stickers_enabled():
         return redirect(url_for('index'))
@@ -2997,6 +3208,7 @@ def wall_of_praise_shield_png():
     return response
 
 @app.route('/players/add', methods=['GET', 'POST'])
+@login_required
 def add_player():
     if request.method == 'POST':
         name = request.form['name']
@@ -3023,6 +3235,7 @@ def add_player():
     return render_template('add_player.html')
 
 @app.route('/players/<int:player_id>/edit', methods=['GET', 'POST'])
+@login_required
 def edit_player(player_id):
     with get_db() as conn:
         if request.method == 'POST':
@@ -3568,7 +3781,10 @@ def paypal_import():
             return render_template('paypal_import.html', error='No file selected')
 
         try:
-            stream = io.StringIO(file.stream.read().decode('utf-8-sig'), newline=None)
+            payload = file.stream.read(MAX_IMPORT_BYTES + 1)
+            if len(payload) > MAX_IMPORT_BYTES:
+                return render_template('paypal_import.html', error='Import file is too large.')
+            stream = io.StringIO(payload.decode('utf-8-sig'), newline=None)
             reader = csv.DictReader(stream)
             with get_db() as conn:
                 imported, matched, skipped = _import_paypal_csv(conn, reader)
@@ -3580,10 +3796,12 @@ def paypal_import():
                 success=f'Imported {imported} payments ({matched} matched to players automatically, '
                         f'{unmatched} need review below). {skipped} rows skipped.'
             )
-        except ValueError as e:
-            return render_template('paypal_import.html', error=str(e))
-        except Exception as e:
-            return render_template('paypal_import.html', error=f'Import failed: {str(e)}')
+        except (UnicodeDecodeError, csv.Error, ValueError, sqlite3.Error):
+            logger.warning('PayPal import rejected: validation or database error')
+            return render_template('paypal_import.html', error='Import failed. Check the file format and try again.')
+        except Exception:
+            logger.exception('PayPal import failed')
+            return render_template('paypal_import.html', error='Import failed. Please try again.')
 
     return render_template('paypal_import.html')
 
@@ -3684,6 +3902,10 @@ def assign_paypal_transaction(txn_id):
     player_id = request.form.get('player_id', type=int)
     remember = request.form.get('remember') == 'on'
     with get_db() as conn:
+        if not conn.execute('SELECT 1 FROM paypal_transactions WHERE id = ?', (txn_id,)).fetchone():
+            return 'Transaction not found', 404
+        if player_id and not conn.execute('SELECT 1 FROM players WHERE id = ?', (player_id,)).fetchone():
+            return 'Player not found', 404
         if remember and player_id:
             txn = conn.execute('SELECT raw_name FROM paypal_transactions WHERE id = ?', (txn_id,)).fetchone()
             if txn:
@@ -3694,7 +3916,7 @@ def assign_paypal_transaction(txn_id):
                 ''', (txn['raw_name'], player_id))
         conn.execute('UPDATE paypal_transactions SET player_id = ? WHERE id = ?', (player_id, txn_id))
         conn.commit()
-    return redirect(request.referrer or url_for('paypal_check_overview'))
+    return redirect(safe_local_referrer('paypal_check_overview'))
 
 
 @app.route('/payments/paypal/mark-paid', methods=['POST'])
@@ -3726,9 +3948,12 @@ def reset_paypal_data():
 @login_required
 def delete_player(player_id):
     with get_db() as conn:
-        # Delete attendance records first (foreign key constraint)
+        if not conn.execute('SELECT 1 FROM players WHERE id = ?', (player_id,)).fetchone():
+            return 'Player not found', 404
         conn.execute('DELETE FROM attendance WHERE player_id = ?', (player_id,))
-        # Delete the player
+        conn.execute('DELETE FROM team_assignments WHERE player_id = ?', (player_id,))
+        conn.execute('DELETE FROM player_share_tokens WHERE player_id = ?', (player_id,))
+        conn.execute('DELETE FROM paypal_transactions WHERE player_id = ?', (player_id,))
         conn.execute('DELETE FROM players WHERE id = ?', (player_id,))
         conn.commit()
     
@@ -3747,6 +3972,10 @@ def merge_players():
         return redirect(url_for('admin_players'))
     
     with get_db() as conn:
+        if not conn.execute('SELECT 1 FROM players WHERE id = ?', (source_player_id,)).fetchone():
+            return 'Source player not found', 404
+        if not conn.execute('SELECT 1 FROM players WHERE id = ?', (target_player_id,)).fetchone():
+            return 'Target player not found', 404
         # Update all attendance records from source to target
         # First, delete any duplicate attendance records (same game)
         conn.execute('''
@@ -3769,9 +3998,30 @@ def merge_players():
         # Update team assignments if they exist
         conn.execute('''
             UPDATE team_assignments 
-            SET player_id = ? 
+            SET player_id = ?
             WHERE player_id = ?
-        ''', (target_player_id, source_player_id))
+              AND NOT EXISTS (
+                  SELECT 1 FROM team_assignments existing
+                  WHERE existing.game_id = team_assignments.game_id
+                    AND existing.player_id = ?
+              )
+        ''', (target_player_id, source_player_id, target_player_id))
+
+        conn.execute('DELETE FROM team_assignments WHERE player_id = ?', (source_player_id,))
+        conn.execute('UPDATE paypal_transactions SET player_id = ? WHERE player_id = ?', (target_player_id, source_player_id))
+        source_token = conn.execute(
+            'SELECT token FROM player_share_tokens WHERE player_id = ?', (source_player_id,)
+        ).fetchone()
+        target_token = conn.execute(
+            'SELECT token FROM player_share_tokens WHERE player_id = ?', (target_player_id,)
+        ).fetchone()
+        if source_token and not target_token:
+            conn.execute(
+                'UPDATE player_share_tokens SET player_id = ? WHERE player_id = ?',
+                (target_player_id, source_player_id),
+            )
+        else:
+            conn.execute('DELETE FROM player_share_tokens WHERE player_id = ?', (source_player_id,))
         
         # Delete the source player
         conn.execute('DELETE FROM players WHERE id = ?', (source_player_id,))
@@ -3781,6 +4031,7 @@ def merge_players():
     return redirect(url_for('admin_players'))
 
 @app.route('/games/add', methods=['GET', 'POST'])
+@login_required
 def add_game():
     if request.method == 'POST':
         date = request.form['date']
@@ -3985,7 +4236,34 @@ def game_detail(game_id):
                          all_players=all_players,
                          weekly_payment_amount=weekly_payment_amount)
 
-@app.route('/games/<int:game_id>/teams')
+@app.route('/games/<int:game_id>/teams', methods=['GET'])
+def view_teams(game_id):
+    with get_db() as conn:
+        game = conn.execute('SELECT * FROM games WHERE id = ?', (game_id,)).fetchone()
+        if not game:
+            return 'Game not found', 404
+        existing_teams = conn.execute('''
+            SELECT p.*, ta.team_number
+            FROM team_assignments ta
+            JOIN players p ON ta.player_id = p.id
+            WHERE ta.game_id = ?
+            ORDER BY ta.team_number, p.name
+        ''', (game_id,)).fetchall()
+
+    team1 = [dict(player) for player in existing_teams if player['team_number'] == 1]
+    team2 = [dict(player) for player in existing_teams if player['team_number'] == 2]
+    return render_template(
+        'teams.html',
+        game=game,
+        team1=team1,
+        team2=team2,
+        teams_generated=bool(existing_teams),
+        is_admin=session.get('logged_in'),
+    )
+
+
+@app.route('/games/<int:game_id>/teams', methods=['POST'])
+@login_required
 def generate_teams(game_id):
     import random
 
@@ -4034,13 +4312,7 @@ def generate_teams(game_id):
                                  teams_generated=True,
                                  is_admin=session.get('logged_in'))
 
-        if not session.get('logged_in'):
-            return render_template('teams.html',
-                                 game=game,
-                                 teams_generated=False,
-                                 is_admin=False)
-
-        # Admin user - generate teams
+        # The POST route is the only path that generates and persists teams.
         playing = conn.execute('''
             SELECT p.*, a.status
             FROM attendance a
@@ -4102,7 +4374,7 @@ def regenerate_teams(game_id):
         conn.execute('DELETE FROM team_assignments WHERE game_id = ?', (game_id,))
         conn.commit()
 
-    return redirect(url_for('generate_teams', game_id=game_id))
+    return redirect(url_for('view_teams', game_id=game_id))
 
 
 @app.route('/games/<int:game_id>/teams/manual', methods=['GET', 'POST'])
@@ -4152,7 +4424,7 @@ def manual_teams(game_id):
 
             conn.commit()
 
-            return redirect(url_for('generate_teams', game_id=game_id))
+            return redirect(url_for('view_teams', game_id=game_id))
 
         playing = conn.execute('''
             SELECT p.*
@@ -4221,11 +4493,18 @@ def teams_watch_view(game_id):
 @app.route('/games/<int:game_id>/attendance', methods=['POST'])
 @login_required
 def update_attendance(game_id):
-    player_id = request.form['player_id']
-    status = request.form['status']
+    player_id = request.form.get('player_id', type=int)
+    status = request.form.get('status', '').strip()
     paid = 1 if request.form.get('paid') == 'on' else 0
+
+    if not player_id or status not in {'playing', 'maybe', 'not_playing'}:
+        return 'Invalid attendance update.', 400
     
     with get_db() as conn:
+        if not conn.execute('SELECT 1 FROM games WHERE id = ?', (game_id,)).fetchone():
+            return 'Game not found', 404
+        if not conn.execute('SELECT 1 FROM players WHERE id = ?', (player_id,)).fetchone():
+            return 'Player not found', 404
         conn.execute('''
             INSERT INTO attendance (game_id, player_id, status, paid)
             VALUES (?, ?, ?, ?)
@@ -4412,8 +4691,13 @@ def import_csv():
             import csv
             import io
             
-            stream = io.StringIO(file.stream.read().decode("UTF8"), newline=None)
+            payload = file.stream.read(MAX_IMPORT_BYTES + 1)
+            if len(payload) > MAX_IMPORT_BYTES:
+                return render_template('import.html', error='Import file is too large.')
+            stream = io.StringIO(payload.decode('utf-8-sig'), newline=None)
             csv_reader = csv.DictReader(stream)
+            if not csv_reader.fieldnames:
+                return render_template('import.html', error='Import failed. The file must include column headers.')
             
             with get_db() as conn:
                 # Create game
@@ -4422,19 +4706,26 @@ def import_csv():
                 game_id = cursor.lastrowid
                 
                 imported = 0
-                for row in csv_reader:
+                for row_number, row in enumerate(csv_reader, start=2):
+                    if row_number > MAX_IMPORT_ROWS + 1:
+                        raise ValueError('row limit exceeded')
                     player_name = row.get('Player Name') or row.get('Name') or row.get('player')
                     status_raw = row.get('Status') or row.get('status') or row.get('Response')
                     
                     if not player_name:
                         continue
+                    player_name = player_name.strip()
+                    if len(player_name) > MAX_IMPORT_FIELD_LENGTH:
+                        raise ValueError('name too long')
 
                     # Normalize alias: CSVs with "you" should map to the real name
                     if player_name.strip().lower() == 'you':
                         player_name = 'Dave Bird'
                     
                     # Normalize status
-                    status_lower = status_raw.lower().strip()
+                    status_lower = (status_raw or '').lower().strip()
+                    if len(status_lower) > MAX_IMPORT_FIELD_LENGTH:
+                        raise ValueError('status too long')
                     if status_lower in ['yes', '✓', '✅', 'playing', 'in']:
                         status = 'playing'
                     elif status_lower in ['maybe', '?', '❓']:
@@ -4460,8 +4751,12 @@ def import_csv():
             
             return render_template('import.html', success=f'Imported {imported} records for game on {date}')
         
-        except Exception as e:
-            return render_template('import.html', error=f'Import failed: {str(e)}')
+        except (UnicodeDecodeError, csv.Error, ValueError, sqlite3.Error):
+            logger.warning('CSV import rejected: validation or database error')
+            return render_template('import.html', error='Import failed. Check the file format and try again.')
+        except Exception:
+            logger.exception('CSV import failed')
+            return render_template('import.html', error='Import failed. Please try again.')
     
     return render_template('import.html')
 

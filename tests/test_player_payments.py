@@ -48,6 +48,7 @@ class PlayerPaymentTests(unittest.TestCase):
         self.client = payment_app.app.test_client()
         with self.client.session_transaction() as session:
             session['logged_in'] = True
+            session['_csrf_token'] = 'payment-test-token'
 
     def cleanup_db(self):
         gc.collect()
@@ -55,7 +56,10 @@ class PlayerPaymentTests(unittest.TestCase):
 
     def test_ajax_payment_update_persists_checked_and_unchecked_values(self):
         endpoint = f'/players/{self.player_id}/payments'
-        headers = {'X-Requested-With': 'XMLHttpRequest'}
+        headers = {
+            'X-Requested-With': 'XMLHttpRequest',
+            'X-CSRFToken': 'payment-test-token',
+        }
 
         response = self.client.post(
             endpoint,

@@ -72,6 +72,7 @@
         <a href="/share-target?game_id={{ game.id }}" class="btn" style="margin-bottom: 12px; background-color: #607d8b;">📋 Import from WhatsApp</a>
         <p style="color: #7f8c8d; font-size: 0.9em; margin: -2px 0 12px 0;">Share WhatsApp text to the WNFC PWA, then prepare the player list for this game.</p>
         <form method="POST" action="/games/{{ game.id }}/bulk-attendance">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
             <div class="form-group">
                 <label for="historic_players">Quick Select Historic Players (Multi-select enabled)</label>
                 <select id="historic_players" multiple size="10" style="width: 100%; margin-bottom: 10px; padding: 12px; border: 2px solid #3498db; font-size: 16px; border-radius: 4px;">
@@ -97,6 +98,7 @@
     
     <h3 style="font-size: 1.1em; margin-bottom: 10px;">Or Add Individual Player</h3>
     <form method="POST" action="/games/{{ game.id }}/attendance">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
             <label for="player_id">Player</label>
             <select id="player_id" name="player_id" required>
@@ -147,6 +149,7 @@
     <div id="payment-inline-message" style="display: none; margin-bottom: 12px; padding: 10px 12px; border-radius: 4px; font-size: 0.9em;"></div>
     
     <form method="POST" action="/games/{{ game.id }}/bulk-remove" style="margin-bottom: 20px;">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
             <label for="remove_players">Select Players to Remove (if pulling out)</label>
             <select id="remove_players" name="player_ids" multiple size="8" style="width: 100%; margin-bottom: 10px; padding: 12px; border: 2px solid #e74c3c; font-size: 16px; border-radius: 4px;">
@@ -165,6 +168,7 @@
         {% for player in playing %}
         <li data-paid="{{ 1 if player.paid else 0 }}" data-chargeable="{{ 0 if player.payment_exempt else 1 }}" style="padding: 8px 0; border-bottom: 1px solid #eee;">
             <form method="POST" action="/games/{{ game.id }}/payment" style="display: flex; align-items: center; gap: 12px;">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                 <div style="flex: 1 1 auto; min-width: 0;">
                     {{ player.name }}
                     {% if player.phone %}
@@ -378,7 +382,8 @@ if (unpaidOnlyToggle && paymentsList) {
                     },
                     body: new URLSearchParams({
                         player_id: playerIdInput.value,
-                        paid: newPaid
+                        paid: newPaid,
+                        _csrf_token: '{{ csrf_token() }}'
                     })
                 });
 
@@ -540,21 +545,25 @@ function confirmBulkMatches() {
         else playerIds.push(val);
     });
 
-    const form = document.createElement('form');
-    form.method = 'POST';
-    form.action = '/games/{{ game.id }}/bulk-attendance-confirm';
+    // Submit the original server-rendered form so its CSRF field and browser
+    // session remain together. Creating a second form can lose the token when
+    // the page is restored from browser/PWA state.
+    if (!_bulkForm) {
+        alert('Security token unavailable. Please refresh the page and try again.');
+        return;
+    }
+    _bulkForm.action = '/games/{{ game.id }}/bulk-attendance-confirm';
     playerIds.forEach(id => {
         const inp = document.createElement('input');
         inp.type = 'hidden'; inp.name = 'player_ids'; inp.value = id;
-        form.appendChild(inp);
+        _bulkForm.appendChild(inp);
     });
     newNames.forEach(n => {
         const inp = document.createElement('input');
         inp.type = 'hidden'; inp.name = 'new_names'; inp.value = n;
-        form.appendChild(inp);
+        _bulkForm.appendChild(inp);
     });
-    document.body.appendChild(form);
-    form.submit();
+    HTMLFormElement.prototype.submit.call(_bulkForm);
 }
 </script>
 {% endblock %}
