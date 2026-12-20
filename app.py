@@ -20,6 +20,7 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import defaultdict
 from urllib.parse import urlparse
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
@@ -845,6 +846,228 @@ def get_available_season_years(conn):
     return sorted(years, reverse=True)
 
 
+PLAYER_RATING_MIN = 1
+PLAYER_RATING_MAX = 5
+PLAYER_SCORE_ALGORITHM_VERSION = 'v1'
+PLAYER_SCORE_CONFIDENCE_GAMES = 5
+
+
+def calculate_player_rating(wins, losses, draws):
+    """Return the deterministic 1–5 rating for a player's completed results."""
+    counts = (wins, losses, draws)
+    if any(not isinstance(value, int) or value < 0 for value in counts):
+        raise ValueError('Result counts must be non-negative integers.')
+
+    games_played = wins + losses + draws
+    if games_played == 0:
+        return None
+
+    performance = (wins - losses) / games_played
+    confidence = min(games_played / PLAYER_SCORE_CONFIDENCE_GAMES, 1.0)
+    raw_rating = 3 + (2 * performance * confidence)
+    rounded_rating = int(raw_rating + 0.5)
+    return max(PLAYER_RATING_MIN, min(PLAYER_RATING_MAX, rounded_rating))
+
+
+def get_current_player_rating(player):
+    """Return a valid current rating without consulting historical snapshots."""
+    rating = player.get('skill_rating')
+    if isinstance(rating, int) and PLAYER_RATING_MIN <= rating <= PLAYER_RATING_MAX:
+        return rating
+    return None
+
+
+def aggregate_player_results(conn, source_year):
+    """Aggregate valid player outcomes and source-game counts for one year."""
+    source_games = conn.execute(
+        '''
+        SELECT id, team1_score, team2_score, is_abandoned
+        FROM games
+        WHERE CAST(strftime('%Y', date) AS INTEGER) = ?
+        ''',
+        (source_year,),
+    ).fetchall()
+    eligible_game_ids = {
+        row['id']
+        for row in source_games
+        if row['team1_score'] is not None
+        and row['team2_score'] is not None
+        and (row['is_abandoned'] is None or row['is_abandoned'] == 0)
+    }
+
+    players = defaultdict(
+        lambda: {
+            'games_played': 0,
+            'wins': 0,
+            'losses': 0,
+            'draws': 0,
+        }
+    )
+    if eligible_game_ids:
+        placeholders = ','.join('?' for _ in eligible_game_ids)
+        rows = conn.execute(
+            f'''
+            SELECT g.id, g.team1_score, g.team2_score,
+                   ta.player_id, ta.team_number
+            FROM games g
+            JOIN team_assignments ta ON ta.game_id = g.id
+            WHERE g.id IN ({placeholders})
+              AND ta.team_number IN (1, 2)
+            ORDER BY g.id, ta.player_id
+            ''',
+            tuple(eligible_game_ids),
+        ).fetchall()
+
+        for row in rows:
+            stats = players[row['player_id']]
+            stats['games_played'] += 1
+            if row['team1_score'] == row['team2_score']:
+                stats['draws'] += 1
+            elif (
+                row['team_number'] == 1
+                and row['team1_score'] > row['team2_score']
+            ) or (
+                row['team_number'] == 2
+                and row['team2_score'] > row['team1_score']
+            ):
+                stats['wins'] += 1
+            else:
+                stats['losses'] += 1
+
+    return {
+        'players': dict(players),
+        'eligible_games': len(eligible_game_ids),
+        'skipped_games': len(source_games) - len(eligible_game_ids),
+    }
+
+
+def recalculate_player_scores(conn, source_year, target_year):
+    """Create target-season snapshots and update current ratings atomically."""
+    aggregate = aggregate_player_results(conn, source_year)
+    player_rows = conn.execute(
+        'SELECT id, name, skill_rating FROM players ORDER BY name COLLATE NOCASE, id'
+    ).fetchall()
+    prepared = []
+
+    for player in player_rows:
+        stats = aggregate['players'].get(
+            player['id'],
+            {'games_played': 0, 'wins': 0, 'losses': 0, 'draws': 0},
+        )
+        games_played = stats['games_played']
+        previous_rating = player['skill_rating']
+        if not isinstance(previous_rating, int) or not (
+            PLAYER_RATING_MIN <= previous_rating <= PLAYER_RATING_MAX
+        ):
+            previous_rating = 3
+
+        rating = calculate_player_rating(
+            stats['wins'], stats['losses'], stats['draws']
+        )
+        source = 'recalculated' if rating is not None else 'carried_forward'
+        if rating is None:
+            rating = previous_rating
+
+        prepared.append({
+            'player_id': player['id'],
+            'name': player['name'],
+            'season_year': target_year,
+            'source_season_year': source_year,
+            'rating': rating,
+            'games_played': games_played,
+            'wins': stats['wins'],
+            'losses': stats['losses'],
+            'draws': stats['draws'],
+            'source': source,
+            'algorithm_version': PLAYER_SCORE_ALGORITHM_VERSION,
+            'previous_rating': previous_rating,
+        })
+
+    for row in prepared:
+        conn.execute(
+            '''
+            INSERT INTO player_skill_ratings
+                (player_id, season_year, source_season_year, rating,
+                 games_played, wins, losses, draws, source,
+                 algorithm_version, calculated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(player_id, season_year) DO UPDATE SET
+                source_season_year = excluded.source_season_year,
+                rating = excluded.rating,
+                games_played = excluded.games_played,
+                wins = excluded.wins,
+                losses = excluded.losses,
+                draws = excluded.draws,
+                source = excluded.source,
+                algorithm_version = excluded.algorithm_version,
+                calculated_at = CURRENT_TIMESTAMP
+            ''',
+            (
+                row['player_id'],
+                row['season_year'],
+                row['source_season_year'],
+                row['rating'],
+                row['games_played'],
+                row['wins'],
+                row['losses'],
+                row['draws'],
+                row['source'],
+                row['algorithm_version'],
+            ),
+        )
+        conn.execute(
+            'UPDATE players SET skill_rating = ? WHERE id = ?',
+            (row['rating'], row['player_id']),
+        )
+
+    return {
+        'source_season_year': source_year,
+        'target_season_year': target_year,
+        'eligible_games': aggregate['eligible_games'],
+        'skipped_games': aggregate['skipped_games'],
+        'players_recalculated': sum(
+            row['source'] == 'recalculated' for row in prepared
+        ),
+        'players_carried_forward': sum(
+            row['source'] == 'carried_forward' for row in prepared
+        ),
+        'rows': prepared,
+    }
+
+
+def get_player_score_history(conn, target_year=None):
+    """Return administrator-only rating snapshots ordered newest first."""
+    params = []
+    where = ''
+    if target_year is not None:
+        where = 'WHERE ps.season_year <= ?'
+        params.append(target_year)
+
+    return conn.execute(
+        f'''
+        SELECT
+            ps.*,
+            p.name,
+            COALESCE(
+                (
+                    SELECT previous.rating
+                    FROM player_skill_ratings previous
+                    WHERE previous.player_id = ps.player_id
+                      AND previous.season_year < ps.season_year
+                    ORDER BY previous.season_year DESC
+                    LIMIT 1
+                ),
+                ps.rating
+            ) AS previous_rating
+        FROM player_skill_ratings ps
+        JOIN players p ON p.id = ps.player_id
+        {where}
+        ORDER BY ps.season_year DESC, p.name COLLATE NOCASE, p.id
+        ''',
+        tuple(params),
+    ).fetchall()
+
+
 MAX_SHARED_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMPORT_BYTES = 4 * 1024 * 1024
 MAX_IMPORT_ROWS = 500
@@ -1442,6 +1665,32 @@ def init_db():
                 archived_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS player_skill_ratings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                player_id INTEGER NOT NULL,
+                season_year INTEGER NOT NULL,
+                source_season_year INTEGER NOT NULL,
+                rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+                games_played INTEGER NOT NULL DEFAULT 0 CHECK (games_played >= 0),
+                wins INTEGER NOT NULL DEFAULT 0 CHECK (wins >= 0),
+                losses INTEGER NOT NULL DEFAULT 0 CHECK (losses >= 0),
+                draws INTEGER NOT NULL DEFAULT 0 CHECK (draws >= 0),
+                source TEXT NOT NULL CHECK (
+                    source IN ('recalculated', 'carried_forward', 'manual')
+                ),
+                algorithm_version TEXT,
+                calculated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (player_id) REFERENCES players(id),
+                UNIQUE (player_id, season_year)
+            )
+        ''')
+        conn.execute(
+            '''
+            CREATE INDEX IF NOT EXISTS idx_player_skill_ratings_season_player
+            ON player_skill_ratings(season_year, player_id)
+            '''
+        )
         conn.execute(
             '''
             INSERT OR IGNORE INTO settings (key, value)
@@ -2074,6 +2323,73 @@ def upload_player_face(player_id):
     ok, _ = save_player_face(player_id, file)
     return redirect(url_for('edit_player', player_id=player_id))
 
+@app.route('/admin/player-scores')
+@login_required
+def admin_player_scores():
+    with get_db() as conn:
+        target_year = parse_season_year(request.args.get('year'))
+        if target_year is None:
+            target_year = get_active_season_year(conn)
+        rows = [
+            dict(row)
+            for row in get_player_score_history(conn, target_year=target_year)
+        ]
+
+    return render_template(
+        'admin_player_scores.html',
+        summary=None,
+        rows=rows,
+        error=request.args.get('error'),
+    )
+
+
+@app.route('/admin/player-scores/recalculate', methods=['POST'])
+@login_required
+def recalculate_player_scores_route():
+    source_year = parse_season_year(request.form.get('source_season_year'))
+    target_year = parse_season_year(request.form.get('target_season_year'))
+    if (
+        source_year is None
+        or target_year is None
+        or target_year <= source_year
+    ):
+        return redirect(url_for(
+            'admin_settings',
+            score_error='Choose valid seasons with the target year after the source year.',
+        ))
+
+    try:
+        with get_db() as conn:
+            summary = recalculate_player_scores(conn, source_year, target_year)
+            rows = [dict(row) for row in summary['rows']]
+    except Exception:
+        logger.exception(
+            'Player score recalculation failed: source_year=%s target_year=%s',
+            source_year,
+            target_year,
+        )
+        return redirect(url_for(
+            'admin_settings',
+            score_error='Player score recalculation failed. Existing ratings were not changed.',
+        ))
+
+    logger.info(
+        'Player score recalculation completed: source_year=%s target_year=%s '
+        'eligible_games=%s players_recalculated=%s players_carried_forward=%s',
+        summary['source_season_year'],
+        summary['target_season_year'],
+        summary['eligible_games'],
+        summary['players_recalculated'],
+        summary['players_carried_forward'],
+    )
+    return render_template(
+        'admin_player_scores.html',
+        summary=summary,
+        rows=rows,
+        error=None,
+    )
+
+
 @app.route('/admin/settings', methods=['GET', 'POST'])
 @login_required
 def admin_settings():
@@ -2153,7 +2469,8 @@ def admin_settings():
         active_season_year=active_season_year,
         next_season_year=active_season_year + 1,
         season_reset=request.args.get('season_reset'),
-        season_error=request.args.get('season_error')
+        season_error=request.args.get('season_error'),
+        score_error=request.args.get('score_error'),
     )
 
 
@@ -4325,11 +4642,17 @@ def generate_teams(game_id):
             return render_template('teams.html', game=game, error='Need at least 2 players to create teams', is_admin=True, teams_generated=False)
 
         players_list = [dict(player) for player in playing]
-        players_list.sort(key=lambda x: x.get('skill_rating', 5), reverse=True)
+        players_list.sort(
+            key=lambda x: get_current_player_rating(x) or 0,
+            reverse=True,
+        )
 
         from itertools import groupby
         shuffled_list = []
-        for _, group in groupby(players_list, key=lambda x: x.get('skill_rating', 5)):
+        for _, group in groupby(
+            players_list,
+            key=lambda x: get_current_player_rating(x) or 0,
+        ):
             group_list = list(group)
             random.shuffle(group_list)
             shuffled_list.extend(group_list)

@@ -106,6 +106,7 @@ pytest
 - `games` — game metadata, scores, and game status
 - `attendance` — per-game player status
 - `team_assignments` — generated/manual team splits
+- `player_skill_ratings` — season snapshots of the 1–5 balancing rating
 - `settings` — app-level toggles
 
 ## Key Features
@@ -148,6 +149,7 @@ pytest
 - `/admin/games` — manage games
 - `/admin/players` — manage players + attendance stats
 - `/admin/settings` — notifications toggle
+- `/admin/player-scores` — review season-based player rating snapshots
 - `/leaderboard` — wins + attendance leaderboards
 - `/leaderboard/all-time` — forever wins and attendance leaderboard across every season
 - `/seasons` — browse active and archived seasons
@@ -158,6 +160,13 @@ pytest
 - `/healthz` or `/status` — health/version check
 
 Season stats use the active season selected in Admin → Settings. Starting a new season archives the previous year without deleting games, attendance or team assignments. Archived seasons remain available from `/seasons`.
+
+At the end of a season, an administrator can use Admin → Settings → Recalculate
+player scores. The calculation uses completed games with final scores and valid
+team assignments, counts wins/losses/draws, and produces a new 1–5 rating for
+the target season. Abandoned or incomplete games are excluded. Earlier season
+ratings remain available in `/admin/player-scores`; players with no eligible
+games carry forward their current rating for review.
 
 The footer and health endpoints show release version `2026.10.15.1` followed by the app's startup timestamp. The service worker refreshes old app caches and loads pages from the network so a cached homepage cannot hide a deployed update.
 
